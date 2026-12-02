@@ -135,6 +135,9 @@ func ParseRowDetails(other string, includeBilling bool) RowDetails {
 	details.TextOutput = optFloat(data, "text_output")
 	details.AudioOutput = optFloat(data, "audio_output")
 	details.ImageOutput = optFloat(data, "image_output")
+	if frt := optFloat(data, "frt"); frt != nil && *frt > 0 {
+		details.FRTMs = frt
+	}
 
 	details.AudioInput = optFloat(data, "audio_input")
 	if details.AudioInput == nil || *details.AudioInput == 0 {

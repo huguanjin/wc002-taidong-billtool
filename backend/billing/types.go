@@ -344,6 +344,8 @@ type RowDetails struct {
 	ReasoningTokens     *float64
 	WebSearchCalls      float64
 	ToolSurcharges      string
+	// FRTMs 首字响应时间（毫秒），来自 other.frt；仅流式请求有值，缺失或 <=0 时为 nil。
+	FRTMs *float64
 	// Billing 仅当 Params.IncludeBillingParams 为真时才会被填充。
 	Billing BillingDetails
 }

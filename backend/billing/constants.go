@@ -1,5 +1,7 @@
 package billing
 
+import "math"
+
 // 与 log_to_bill.py 保持一致的计费常量与官方刊例价表。
 const (
 	CacheReadMult       = 0.1
@@ -137,6 +139,8 @@ var SanitizedDetailColumns = []string{
 	"reasoning_tokens",
 	"web_search_calls",
 	"tool_surcharges",
+	"frt_ms",
+	"frt_sec",
 }
 
 // SanitizedBillingColumns 可选输出的站点内部计费参数列（需 Params.IncludeBillingParams
@@ -205,7 +209,17 @@ func detailCells(d RowDetails) []interface{} {
 		ptrCell(d.ReasoningTokens),
 		d.WebSearchCalls,
 		strCell(d.ToolSurcharges),
+		ptrCell(d.FRTMs),
+		frtSecCell(d.FRTMs),
 	}
+}
+
+// frtSecCell 把首字响应毫秒数换算成秒（保留 2 位小数）；缺失时留空。
+func frtSecCell(ms *float64) interface{} {
+	if ms == nil {
+		return nil
+	}
+	return math.Round(*ms/1000*100) / 100
 }
 
 // billingCells 按 SanitizedBillingColumns 顺序返回计费参数列的值，语义同 detailCells。

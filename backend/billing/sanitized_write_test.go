@@ -16,7 +16,7 @@ var sanitizedTestHeaders = []string{"model_name", "group", "prompt_tokens", "com
 var wantSanitizedDetailHeaders = []string{
 	"uncached_input_tokens", "input_tokens_total", "usage_semantic", "cache_write_tokens",
 	"text_input_tokens", "text_output_tokens", "audio_input_tokens", "audio_output_tokens",
-	"image_output_tokens", "reasoning_tokens", "web_search_calls", "tool_surcharges",
+	"image_output_tokens", "reasoning_tokens", "web_search_calls", "tool_surcharges", "frt_ms", "frt_sec",
 }
 
 // wantSanitizedBillingHeaders 对应 3.2 节可选计费参数列顺序。
@@ -29,7 +29,7 @@ var wantSanitizedBillingHeaders = []string{
 const sanitizedTestOtherFull = `{"usage_semantic":"anthropic","input_tokens_total":1300,"cache_write_tokens":250,` +
 	`"text_input":10,"text_output":20,"audio_input":5,"audio_output":6,"image_output":7,` +
 	`"completion_tokens_details":{"reasoning_tokens":42},` +
-	`"tool_surcharges":[{"name":"web_search","count":2,"price":10}],` +
+	`"tool_surcharges":[{"name":"web_search","count":2,"price":10}],"frt":3045,` +
 	`"model_ratio":1.5,"group_ratio":0.8,"billing_mode":"token","matched_tier":"base",` +
 	`"pre_consumed_quota":100,"actual_quota":90}`
 
@@ -104,6 +104,10 @@ func TestCSVSanitizedWriterDetailColumns(t *testing.T) {
 		assert.Equal(t, "42", full[col["reasoning_tokens"]])
 		assert.Equal(t, "2", full[col["web_search_calls"]])
 		assert.Equal(t, "web_search×2@10", full[col["tool_surcharges"]])
+		assert.Equal(t, "3045", full[col["frt_ms"]])
+		assert.Equal(t, "3.05", full[col["frt_sec"]])
+		assert.Equal(t, "", empty[col["frt_ms"]])
+		assert.Equal(t, "", empty[col["frt_sec"]])
 
 		// 全空行：计费口径字段写 0，其余缺字段留空（csv 空串）。
 		assert.Equal(t, "0", empty[col["cache_tokens"]])
