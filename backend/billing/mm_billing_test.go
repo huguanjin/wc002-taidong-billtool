@@ -209,9 +209,126 @@ func TestMMCustomerWithoutSettleCurrencyKeepsOriginalCurrencies(t *testing.T) {
 	for _, sheet := range []string{"国内明细", "海外明细"} {
 		rows, err := f.GetRows(sheet)
 		require.NoError(t, err)
-		assert.Len(t, rows[0], 12, sheet+"：没有折算就没有汇率列")
+		assert.Len(t, rows[mmDetailHeadRow-1], 12, sheet+"：没有折算就没有汇率列")
 	}
 	assert.NotContains(t, MMBillSummaryText(b), "汇率")
+}
+
+// 客户版 xlsx 的金额都是公式 + 缓存值：公式能让客户自己验算，缓存值保证不重算的查看器也有数字。
+func TestMMCustomerWorkbookUsesVerifiableFormulas(t *testing.T) {
+	const twin = "2067165316965737075" // 与 keyDataeyes 只差末位：转成数字后前 15 位相同
+	fx := synthFixture()
+	fx.keyOwner[twin], fx.keyNames[twin] = 1, "dataeyes-twin"
+	in := fx.input(shuyanRules())
+	in.Customer = MMCustomer{ID: 1, Name: "数眼"}
+	in.Lines = append(in.Lines,
+		MMLine{ID: 90, ImportID: 1, SrcRow: 90, BizDate: "2026-11-24", KeyID: twin, KeyNameRaw: "dataeyes-twin", Method: "chatcompletion-v2",
+			Model: "MiniMax-M3-512k", List: MustMMDec("7.123456"), Flag: "normal", Account: MMAccountCN, Currency: "CNY"},
+		MMLine{ID: 91, ImportID: 1, SrcRow: 91, BizDate: "2026-11-26", KeyID: keyDataeyes, KeyNameRaw: "Dataeyes", Method: "adjust",
+			Model: "MiniMax-M3-512k", List: MustMMDec("-10"), Flag: "adjust", Account: MMAccountCN, Currency: "CNY"})
+	in.DBRowCount += 2
+	in.DBListTotals = map[string]MMDec{MMAccountCN: fx.totals[MMAccountCN].Add(MustMMDec("-2.876544")), MMAccountOS: fx.totals[MMAccountOS]}
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+	b := buildBatchFromPreview(t, p, in.Customer)
+	data, err := MMBuildCustomerWorkbook(b)
+	require.NoError(t, err)
+	f, err := excelize.OpenReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer f.Close()
+
+	raw := excelize.Options{RawCellValue: true}
+	formula := func(sheet, cell string) string {
+		s, err := f.GetCellFormula(sheet, cell)
+		require.NoError(t, err)
+		return s
+	}
+	cached := func(sheet, cell string) string {
+		s, err := f.GetCellValue(sheet, cell, raw)
+		require.NoError(t, err)
+		return s
+	}
+
+	// 明细：表头在第 4 行，数据从第 5 行起；国内 6 行正常消耗 → 合计在第 11 行，调账另起一区。
+	rows, err := f.GetRows("国内明细")
+	require.NoError(t, err)
+	assert.Equal(t, mmCustomerHeaders, rows[mmDetailHeadRow-1])
+	for i, h := range mmCustomerHeaders {
+		assert.True(t, strings.HasPrefix(h, mmCustomerColumns[i]), h)
+	}
+	assert.Equal(t, "J5*K5", formula("国内明细", "L5"))
+	assert.Equal(t, "80", cached("国内明细", "L5"), "100 × 0.8，公式带缓存值")
+	assert.Equal(t, "合计", cached("国内明细", "A11"))
+	assert.Equal(t, "SUM(J5:J10)", formula("国内明细", "J11"))
+	assert.Equal(t, "SUM(L5:L10)", formula("国内明细", "L11"))
+	assert.Equal(t, "407.123456", cached("国内明细", "J11"))
+	assert.Equal(t, "调账小计", cached("国内明细", "A15"))
+	assert.Equal(t, "SUM(L14:L14)", formula("国内明细", "L15"))
+	assert.Equal(t, "-8", cached("国内明细", "L15"))
+
+	// 汇总：按 Key 从明细表汇总。必须是文本精确匹配，SUMIF / COUNTIF 会把两个相近的 19 位 Key 算到一起。
+	assert.Equal(t, keyDataeyes, cached(mmSumSheet, "A6"))
+	assert.Equal(t, twin, cached(mmSumSheet, "A7"))
+	for _, c := range []string{"C6", "D6", "E6", "C7", "D7", "E7"} {
+		fm := formula(mmSumSheet, c)
+		assert.True(t, strings.HasPrefix(fm, "SUMPRODUCT(('国内明细'!$B$5:$B$10=A"), fm)
+		assert.NotContains(t, fm, "SUMIF")
+		assert.NotContains(t, fm, "COUNTIF")
+	}
+	assert.Equal(t, "400", cached(mmSumSheet, "D6"))
+	assert.Equal(t, "322", cached(mmSumSheet, "E6"))
+	assert.Equal(t, "7.123456", cached(mmSumSheet, "D7"))
+	assert.Equal(t, "SUM(E6:E7)", formula(mmSumSheet, "E8"))
+	assert.Equal(t, "IF(D8=0,0,E8/D8)", formula(mmSumSheet, "F8"))
+	assert.Equal(t, "'国内明细'!L15", formula(mmSumSheet, "E9"), "调账单列，引用明细表的调账小计")
+
+	// 明细合计用公式引擎真算一遍，必须与系统合计一致。
+	// （汇总表的 SUMPRODUCT 是数组运算，excelize 的引擎不支持，只校验公式文本与缓存值。）
+	cn := accountOf(p, MMAccountCN)
+	assert.Equal(t, cn.ListTotal.Fixed(6), MustMMDec(cached(mmSumSheet, "D8")).Fixed(6))
+	assert.Equal(t, cn.SettleTotal.Fixed(6), MustMMDec(cached(mmSumSheet, "E8")).Fixed(6))
+	got, err := f.CalcCellValue("国内明细", "L11", raw)
+	require.NoError(t, err)
+	assert.Equal(t, cn.SettleTotal.Fixed(6), MustMMDec(got).Fixed(6))
+
+	// 需要折算的账户多出「汇率 / 折算后金额」两列，同样是公式。
+	in.Customer = MMCustomer{ID: 1, Name: "数眼", Currency: "USD", FxRate: "0.14"}
+	p, err = MMComputeBill(in)
+	require.NoError(t, err)
+	data, err = MMBuildCustomerWorkbook(buildBatchFromPreview(t, p, in.Customer))
+	require.NoError(t, err)
+	f2, err := excelize.OpenReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer f2.Close()
+	fm, err := f2.GetCellFormula("国内明细", "N5")
+	require.NoError(t, err)
+	assert.Equal(t, "L5*M5", fm)
+	fm, err = f2.GetCellFormula("国内明细", "N11")
+	require.NoError(t, err)
+	assert.Equal(t, "L11*M11", fm)
+	rows, err = f2.GetRows("海外明细")
+	require.NoError(t, err)
+	assert.Len(t, rows[mmDetailHeadRow-1], 12, "海外本来就是 USD，不折算")
+}
+
+// 客户名称是客户自己的命名，出现在标题里不算敏感字段；其他位置照常拦截。
+func TestMMScanWorkbookIgnoresCustomerNameOnly(t *testing.T) {
+	fx := synthFixture()
+	in := fx.input(shuyanRules())
+	in.Customer = MMCustomer{ID: 1, Name: "官方旗舰店"}
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+	b := buildBatchFromPreview(t, p, in.Customer)
+	data, err := MMBuildCustomerWorkbook(b)
+	require.NoError(t, err)
+	hits, err := mmScanWorkbook(data)
+	require.NoError(t, err)
+	assert.NotEmpty(t, hits, "不带豁免时标题里的「官方」会被扫到")
+
+	b.Lines[0].Method = "官方补差"
+	_, err = MMBuildCustomerWorkbook(b)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "已阻断导出")
 }
 
 func TestMMCustomerSettleCurrencyConvertsOnlyTheOtherCurrency(t *testing.T) {

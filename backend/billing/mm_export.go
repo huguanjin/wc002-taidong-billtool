@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/xuri/excelize/v2"
 )
@@ -64,191 +65,301 @@ func mmGroupDigits(s string) string {
 
 func mmMoney(d MMDec) string { return mmGroupDigits(d.Fixed(4)) }
 
+// 客户版明细表头：与 mmCustomerColumns 一一对应，用量列带单位提示。
+var mmCustomerHeaders = []string{
+	"账单归属日期", "接口密钥ID", "接口密钥名称", "消费账号", "接口", "模型",
+	"输入用量\n（token/字符/search）", "输出用量\n（token/字符/search）", "总用量\n（token/字符/search）",
+	"结算原价", "客户折扣", "客户结算金额",
+}
+
+const (
+	mmSumSheet       = "按Key汇总"
+	mmDetailHeadRow  = 4 // 明细表：1 标题 / 2 副标题 / 3 空行 / 4 表头
+	mmDetailFirstRow = 5
+)
+
+func mmCurrencyName(cur string) string {
+	switch cur {
+	case "CNY":
+		return "人民币"
+	case "USD":
+		return "美元"
+	}
+	return cur
+}
+
+func mmCurrencyUnit(cur string) string {
+	switch cur {
+	case "CNY":
+		return "元"
+	case "USD":
+		return "美元"
+	}
+	return cur
+}
+
+// mmPeriodTitle 标题里的账期：单月写「2026年11月」，区间写起止日期。
+func mmPeriodTitle(info MMBatchInfo) string {
+	if t, err := time.Parse("2006-01", info.PeriodLabel); err == nil {
+		return fmt.Sprintf("%d年%d月", t.Year(), int(t.Month()))
+	}
+	return info.PeriodStart + " 至 " + info.PeriodEnd
+}
+
+type mmBillStyles struct {
+	title, titleSm, sub, section, head, note int
+	// 汇总表数据行（10 号字）
+	sText, sCenter, sInt, sMoney, sRate, sFx int
+	// 小计 / 合计行
+	tLabel, tInt, tMoney, tRate, tFx int
+	// 明细数据行（9 号字）
+	dText, dCenter, dQty, dQtyFrac, dMoney, dDisc, dFx int
+}
+
+func mmNewBillStyles(f *excelize.File) (*mmBillStyles, error) {
+	border := []excelize.Border{
+		{Type: "left", Color: "BFBFBF", Style: 1}, {Type: "right", Color: "BFBFBF", Style: 1},
+		{Type: "top", Color: "BFBFBF", Style: 1}, {Type: "bottom", Color: "BFBFBF", Style: 1},
+	}
+	var firstErr error
+	mk := func(size float64, bold bool, color, fill, align, numFmt string, wrap, bordered bool) int {
+		if color == "" {
+			color = "000000"
+		}
+		st := &excelize.Style{
+			Font:      &excelize.Font{Family: "微软雅黑", Size: size, Bold: bold, Color: color},
+			Alignment: &excelize.Alignment{Horizontal: align, Vertical: "center", WrapText: wrap},
+		}
+		if fill != "" {
+			st.Fill = excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{fill}}
+		}
+		if numFmt != "" {
+			st.CustomNumFmt = &numFmt
+		}
+		if bordered {
+			st.Border = border
+		}
+		id, err := f.NewStyle(st)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		return id
+	}
+	const (
+		navy  = "1F4E79"
+		total = "D9E2F3"
+		money = "#,##0.0000"
+		rate  = "0.0000"
+		fxFmt = "0.00####"
+	)
+	s := &mmBillStyles{
+		title:   mk(15, true, "", "", "center", "", false, false),
+		titleSm: mk(14, true, "", "", "center", "", false, false),
+		sub:     mk(10, false, "595959", "", "center", "", false, false),
+		section: mk(11, true, navy, "F2F2F2", "left", "", false, false),
+		head:    mk(10, true, "FFFFFF", navy, "center", "", true, true),
+		note:    mk(9, false, "808080", "", "left", "", true, false),
+
+		sText:   mk(10, false, "", "", "left", "", false, true),
+		sCenter: mk(10, false, "", "", "center", "", false, true),
+		sInt:    mk(10, false, "", "", "center", "#,##0", false, true),
+		sMoney:  mk(10, false, "", "", "", money, false, true),
+		sRate:   mk(10, false, "", "", "center", rate, false, true),
+		sFx:     mk(10, false, "", "", "center", fxFmt, false, true),
+
+		tLabel: mk(10, true, "", total, "center", "", false, true),
+		tInt:   mk(10, true, "", total, "center", "#,##0", false, true),
+		tMoney: mk(10, true, "", total, "", money, false, true),
+		tRate:  mk(10, true, "", total, "center", rate, false, true),
+		tFx:    mk(10, true, "", total, "center", fxFmt, false, true),
+
+		dText:    mk(9, false, "", "", "left", "", false, true),
+		dCenter:  mk(9, false, "", "", "center", "", false, true),
+		dQty:     mk(9, false, "", "", "", "#,##0", false, true),
+		dQtyFrac: mk(9, false, "", "", "", "#,##0.0#####", false, true),
+		dMoney:   mk(9, false, "", "", "", money, false, true),
+		dDisc:    mk(9, false, "", "", "center", "0.00##", false, true),
+		dFx:      mk(9, false, "", "", "center", fxFmt, false, true),
+	}
+	return s, firstErr
+}
+
+type mmKeyAgg struct {
+	id, name     string
+	rows         int
+	list, settle MMDec
+}
+
+// mmAccSheet 一个账户的明细表布局：行号先算好，汇总表的公式要引用它。
+type mmAccSheet struct {
+	acc            MMAccountSummary
+	sheet          string
+	conv           bool // 该账户币种 ≠ 客户结算币种，需按汇率折算
+	normal, adjust []MMBillLine
+	keys           []mmKeyAgg
+	list, settle   MMDec
+	adjList        MMDec
+	adjSettle      MMDec
+	first, last    int // 正常明细的数据行范围（含）
+	totalRow       int
+	adjTitleRow    int
+	adjFirst       int
+	adjLast        int
+	adjTotalRow    int
+}
+
+func mmCellName(col, row int) string {
+	n, _ := excelize.CoordinatesToCellName(col, row)
+	return n
+}
+
+func mmColName(col int) string {
+	n, _ := excelize.ColumnNumberToName(col)
+	return n
+}
+
+// mmV 带样式的值单元格；v 为 nil 时只有样式（合并区域、留空的格子用）。
+func mmV(style int, v interface{}) excelize.Cell { return excelize.Cell{StyleID: style, Value: v} }
+
+// mmF 公式单元格。cached 是系统按同一口径算出的结果，作为缓存值一并写入：
+// 不重算公式的查看器（微信 / 邮箱预览、手机端）也能直接看到数字。
+func mmF(style int, formula string, cached MMDec) excelize.Cell {
+	return excelize.Cell{StyleID: style, Formula: formula, Value: cached.Float64()}
+}
+
+func mmBlanks(style, n int) []interface{} {
+	out := make([]interface{}, n)
+	for i := range out {
+		out[i] = mmV(style, nil)
+	}
+	return out
+}
+
+func mmRatio(num, den MMDec) MMDec {
+	q, ok := num.Quo(den)
+	if !ok {
+		return MMDec{}
+	}
+	return q
+}
+
+// mmLayoutAccount 拆出账户的正常行 / 调账行，按 Key 汇总，并排好明细表的行号。
+func mmLayoutAccount(b *MMIssuedBatch, acc MMAccountSummary, conv bool) (*mmAccSheet, error) {
+	a := &mmAccSheet{acc: acc, sheet: acc.AccountLabel + "明细", conv: conv && acc.Currency != acc.SettleCurrency}
+	byKey := map[string]*mmKeyAgg{}
+	for i, l := range b.Lines {
+		if l.Account != acc.Account {
+			continue
+		}
+		// 导出的公式是「结算原价 × 客户折扣」，快照里的金额必须与之一致，否则宁可不出文件。
+		if err := MMAssertSettle(i+1, l, l.R); err != nil {
+			return nil, fmt.Errorf("导出校验未通过：%w", err)
+		}
+		if l.Flag == "adjust" {
+			a.adjust = append(a.adjust, l)
+			a.adjList, a.adjSettle = a.adjList.Add(l.List), a.adjSettle.Add(l.R)
+			continue
+		}
+		a.normal = append(a.normal, l)
+		a.list, a.settle = a.list.Add(l.List), a.settle.Add(l.R)
+		k := byKey[l.KeyID]
+		if k == nil {
+			k = &mmKeyAgg{id: l.KeyID, name: l.KeyDisplay}
+			byKey[l.KeyID] = k
+		}
+		k.rows++
+		k.list, k.settle = k.list.Add(l.List), k.settle.Add(l.R)
+	}
+	eps := MustMMDec(mmSettleEpsilon)
+	if a.list.Sub(acc.ListTotal).Abs().Cmp(eps) >= 0 || a.settle.Sub(acc.SettleTotal).Abs().Cmp(eps) >= 0 {
+		return nil, fmt.Errorf("导出校验未通过：%s明细合计（结算原价 %s / 客户结算 %s）与账单合计（%s / %s）不一致",
+			acc.AccountLabel, a.list.Fixed(6), a.settle.Fixed(6), acc.ListTotal.Fixed(6), acc.SettleTotal.Fixed(6))
+	}
+	for _, k := range byKey {
+		a.keys = append(a.keys, *k)
+	}
+	sort.Slice(a.keys, func(i, j int) bool {
+		if c := a.keys[i].list.Cmp(a.keys[j].list); c != 0 {
+			return c > 0
+		}
+		return a.keys[i].id < a.keys[j].id
+	})
+	a.first = mmDetailFirstRow
+	a.last = a.first + len(a.normal) - 1
+	a.totalRow = a.last + 1
+	if len(a.adjust) > 0 {
+		a.adjTitleRow = a.totalRow + 2
+		a.adjFirst = a.adjTitleRow + 1
+		a.adjLast = a.adjFirst + len(a.adjust) - 1
+		a.adjTotalRow = a.adjLast + 1
+	}
+	return a, nil
+}
+
 // MMBuildCustomerWorkbook 生成客户版 xlsx：按Key汇总 / 国内明细 / 海外明细（按客户实际涉及的账户生成）。
+//
+// 金额都写成公式并带缓存值，客户可以点开单元格自行核对：
+//   - 明细行：客户结算金额 = 结算原价 × 客户折扣；
+//   - 明细合计：SUM；
+//   - 汇总表各 Key：按接口密钥ID从明细表汇总；小计 = 各 Key 之和；综合折扣 = 客户结算 ÷ 结算原价。
 func MMBuildCustomerWorkbook(b *MMIssuedBatch) ([]byte, error) {
 	f := excelize.NewFile()
 	defer f.Close()
 
-	moneyStyle, err := f.NewStyle(&excelize.Style{CustomNumFmt: strPtr("#,##0.0000")})
+	st, err := mmNewBillStyles(f)
 	if err != nil {
 		return nil, err
 	}
-	rateStyle, err := f.NewStyle(&excelize.Style{CustomNumFmt: strPtr("0.0000")})
-	if err != nil {
-		return nil, err
-	}
-	boldStyle, err := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true}})
-	if err != nil {
-		return nil, err
-	}
-	boldMoney, err := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true}, CustomNumFmt: strPtr("#,##0.0000")})
-	if err != nil {
-		return nil, err
-	}
-
-	const sumSheet = "按Key汇总"
-	if _, err := f.NewSheet(sumSheet); err != nil {
-		return nil, err
-	}
-	_ = f.DeleteSheet("Sheet1")
 
 	conv := b.Info.FxRate != ""
 	fx := MMDec{}
 	if conv {
 		fx = MustMMDec(b.Info.FxRate)
 	}
-
-	cell := func(col, row int) string { n, _ := excelize.CoordinatesToCellName(col, row); return n }
-	setRow := func(sheet string, row int, vals []interface{}, style int) error {
-		for i, v := range vals {
-			c := cell(i+1, row)
-			if s, ok := v.(string); ok {
-				if err := f.SetCellStr(sheet, c, s); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := f.SetCellValue(sheet, c, v); err != nil {
-				return err
-			}
+	sheets := make([]*mmAccSheet, 0, len(b.Accounts))
+	for _, acc := range b.Accounts {
+		a, err := mmLayoutAccount(b, acc, conv)
+		if err != nil {
+			return nil, err
 		}
-		if style != 0 {
-			return f.SetCellStyle(sheet, cell(1, row), cell(len(vals), row), style)
-		}
-		return nil
+		sheets = append(sheets, a)
 	}
 
-	// --- 按Key汇总 ---
-	hdr := []interface{}{"接口密钥ID", "接口密钥名称", "消费账号", "币种", "明细行数", "结算原价", "综合折扣", "客户结算金额"}
-	if conv {
-		hdr = append(hdr, "汇率", "折算后金额")
-	}
-	if err := setRow(sumSheet, 1, hdr, boldStyle); err != nil {
+	if _, err := f.NewSheet(mmSumSheet); err != nil {
 		return nil, err
 	}
-	row := 2
-	for _, acc := range b.Accounts {
-		for _, k := range acc.ByKey {
-			vals := []interface{}{k.KeyID, k.KeyName, acc.AccountLabel, acc.Currency, k.Rows,
-				k.List.Round(6).Float64(), mmRateFloat(k.Settle, k.List), k.Settle.Round(6).Float64()}
-			if conv && acc.Currency != acc.SettleCurrency {
-				vals = append(vals, fx.Float64(), k.Settle.Mul(fx).Round(6).Float64())
-			} else if conv {
-				vals = append(vals, "", "")
-			}
-			if err := setRow(sumSheet, row, vals, 0); err != nil {
-				return nil, err
-			}
-			_ = f.SetCellStyle(sumSheet, cell(6, row), cell(6, row), moneyStyle)
-			_ = f.SetCellStyle(sumSheet, cell(7, row), cell(7, row), rateStyle)
-			_ = f.SetCellStyle(sumSheet, cell(8, row), cell(8, row), moneyStyle)
-			row++
-		}
-		// 合计用未舍入值累加后再舍入。
-		vals := []interface{}{fmt.Sprintf("合计（%s %s）", acc.AccountLabel, acc.Currency), "", acc.AccountLabel, acc.Currency, acc.Rows,
-			acc.ListTotal.Round(4).Float64(), mmRateFloat(acc.SettleTotal, acc.ListTotal), acc.SettleTotal.Round(4).Float64()}
-		if conv && acc.Currency != acc.SettleCurrency {
-			vals = append(vals, fx.Float64(), acc.Converted.Round(4).Float64())
-		} else if conv {
-			vals = append(vals, "", "")
-		}
-		if err := setRow(sumSheet, row, vals, boldStyle); err != nil {
+	_ = f.DeleteSheet("Sheet1")
+	for _, a := range sheets {
+		if _, err := f.NewSheet(a.sheet); err != nil {
 			return nil, err
 		}
-		_ = f.SetCellStyle(sumSheet, cell(6, row), cell(6, row), boldMoney)
-		_ = f.SetCellStyle(sumSheet, cell(8, row), cell(8, row), boldMoney)
-		row += 2
 	}
-	_ = f.SetColWidth(sumSheet, "A", "A", 24)
-	_ = f.SetColWidth(sumSheet, "B", "B", 26)
-	_ = f.SetColWidth(sumSheet, "F", "J", 18)
+	off, on := false, true
+	if err := f.SetSheetView(mmSumSheet, 0, &excelize.ViewOptions{ShowGridLines: &off}); err != nil {
+		return nil, err
+	}
+	// Key ID 是按文本存的 19 位数字，关掉 Excel「以文本形式存储的数字」的绿色角标。
+	textCols := map[string]string{mmSumSheet: "A1:B1048576"}
+	for _, a := range sheets {
+		textCols[a.sheet] = "A1:F1048576"
+	}
+	for sheet, ref := range textCols {
+		if err := f.AddIgnoredErrors(sheet, ref, excelize.IgnoredErrorsNumberStoredAsText); err != nil {
+			return nil, err
+		}
+	}
+	// 缓存值与公式同口径；让 Excel 打开时再整本重算一遍，以它自己的结果为准。
+	if err := f.SetCalcProps(&excelize.CalcPropsOptions{FullCalcOnLoad: &on}); err != nil {
+		return nil, err
+	}
 
-	// --- 各账户明细 ---
-	for _, acc := range b.Accounts {
-		sheet := acc.AccountLabel + "明细"
-		if _, err := f.NewSheet(sheet); err != nil {
+	if err := mmWriteSummarySheet(f, st, b.Info, sheets, fx); err != nil {
+		return nil, err
+	}
+	for _, a := range sheets {
+		if err := mmWriteDetailSheet(f, st, b.Info, a, fx); err != nil {
 			return nil, err
 		}
-		hdr := make([]interface{}, 0, len(mmCustomerColumns)+2)
-		for _, c := range mmCustomerColumns {
-			hdr = append(hdr, c)
-		}
-		convAcc := conv && acc.Currency != acc.SettleCurrency
-		if convAcc {
-			hdr = append(hdr, "汇率", "折算后金额")
-		}
-		if err := setRow(sheet, 1, hdr, boldStyle); err != nil {
-			return nil, err
-		}
-		var normal, adjust []MMBillLine
-		for _, l := range b.Lines {
-			if l.Account != acc.Account {
-				continue
-			}
-			if l.Flag == "adjust" {
-				adjust = append(adjust, l)
-			} else {
-				normal = append(normal, l)
-			}
-		}
-		write := func(r int, l MMBillLine) error {
-			vals := []interface{}{l.BizDate, l.KeyID, l.KeyDisplay, acc.AccountLabel, l.Method, l.Model,
-				l.InQty.Float64(), l.OutQty.Float64(), l.TotalQty.Float64(),
-				l.List.Round(6).Float64(), l.Q.Float64(), l.R.Round(6).Float64()}
-			if convAcc {
-				vals = append(vals, fx.Float64(), l.R.Mul(fx).Round(6).Float64())
-			}
-			if err := setRow(sheet, r, vals, 0); err != nil {
-				return err
-			}
-			_ = f.SetCellStyle(sheet, cell(10, r), cell(10, r), moneyStyle)
-			_ = f.SetCellStyle(sheet, cell(11, r), cell(11, r), rateStyle)
-			_ = f.SetCellStyle(sheet, cell(12, r), cell(12, r), moneyStyle)
-			if convAcc {
-				_ = f.SetCellStyle(sheet, cell(14, r), cell(14, r), moneyStyle)
-			}
-			return nil
-		}
-		r := 2
-		for _, l := range normal {
-			if err := write(r, l); err != nil {
-				return nil, err
-			}
-			r++
-		}
-		tot := []interface{}{"合计", "", "", acc.AccountLabel, "", "", "", "", "",
-			acc.ListTotal.Round(4).Float64(), mmRateFloat(acc.SettleTotal, acc.ListTotal), acc.SettleTotal.Round(4).Float64()}
-		if convAcc {
-			tot = append(tot, fx.Float64(), acc.Converted.Round(4).Float64())
-		}
-		if err := setRow(sheet, r, tot, boldStyle); err != nil {
-			return nil, err
-		}
-		_ = f.SetCellStyle(sheet, cell(10, r), cell(10, r), boldMoney)
-		_ = f.SetCellStyle(sheet, cell(12, r), cell(12, r), boldMoney)
-		r += 2
-		if len(adjust) > 0 {
-			if err := setRow(sheet, r, []interface{}{"调账 / 退款（单独列示，不计入上方合计）"}, boldStyle); err != nil {
-				return nil, err
-			}
-			r++
-			for _, l := range adjust {
-				if err := write(r, l); err != nil {
-					return nil, err
-				}
-				r++
-			}
-			if err := setRow(sheet, r, []interface{}{"调账小计", "", "", acc.AccountLabel, "", "", "", "", "",
-				acc.AdjustList.Round(4).Float64(), "", acc.AdjustSettle.Round(4).Float64()}, boldStyle); err != nil {
-				return nil, err
-			}
-		}
-		_ = f.SetColWidth(sheet, "A", "A", 14)
-		_ = f.SetColWidth(sheet, "B", "B", 24)
-		_ = f.SetColWidth(sheet, "C", "C", 22)
-		_ = f.SetColWidth(sheet, "E", "F", 24)
-		_ = f.SetColWidth(sheet, "G", "L", 16)
-		_ = f.SetPanes(sheet, &excelize.Panes{Freeze: true, YSplit: 1, TopLeftCell: "A2", ActivePane: "bottomLeft"})
 	}
 	f.SetActiveSheet(0)
 
@@ -257,7 +368,7 @@ func MMBuildCustomerWorkbook(b *MMIssuedBatch) ([]byte, error) {
 		return nil, fmt.Errorf("生成 xlsx 失败: %w", err)
 	}
 	// 对生成的文件本身再扫一遍：不信任构造过程，只信任最终产物。
-	if hits, err := mmScanWorkbook(buf.Bytes()); err != nil {
+	if hits, err := mmScanWorkbook(buf.Bytes(), b.Info.CustomerName); err != nil {
 		return nil, err
 	} else if len(hits) > 0 {
 		return nil, fmt.Errorf("客户账单含敏感字段，已阻断导出：%s", strings.Join(hits, "；"))
@@ -265,16 +376,282 @@ func MMBuildCustomerWorkbook(b *MMIssuedBatch) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func mmRateFloat(num, den MMDec) float64 {
-	q, ok := num.Quo(den)
-	if !ok {
-		return 0
+const mmSep = "\u3000｜\u3000"
+
+var mmCNOrdinals = []string{"一", "二", "三", "四", "五", "六", "七", "八", "九", "十"}
+
+func mmWriteSummarySheet(f *excelize.File, st *mmBillStyles, info MMBatchInfo, sheets []*mmAccSheet, fx MMDec) error {
+	sw, err := f.NewStreamWriter(mmSumSheet)
+	if err != nil {
+		return err
 	}
-	return q.Round(6).Float64()
+	ncol := 6
+	var convNotes []string
+	for _, a := range sheets {
+		if a.conv {
+			ncol = 8
+			convNotes = append(convNotes, fmt.Sprintf("%s（%s）按汇率 %s 折算为 %s 结算", a.acc.AccountLabel, a.acc.Currency, fx.Trim(6), a.acc.SettleCurrency))
+		}
+	}
+	for i, w := range []float64{24, 26, 10, 20, 20, 12, 10, 20}[:ncol] {
+		if err := sw.SetColWidth(i+1, i+1, w); err != nil {
+			return err
+		}
+	}
+	banner := func(row, style, width int, text string, height float64) error {
+		cells := append([]interface{}{mmV(style, text)}, mmBlanks(style, width-1)...)
+		var opts []excelize.RowOpts
+		if height > 0 {
+			opts = append(opts, excelize.RowOpts{Height: height})
+		}
+		if err := sw.SetRow(mmCellName(1, row), cells, opts...); err != nil {
+			return err
+		}
+		return sw.MergeCell(mmCellName(1, row), mmCellName(width, row))
+	}
+
+	if err := banner(1, st.title, ncol, fmt.Sprintf("%s MiniMax 消耗账单汇总（%s）", info.CustomerName, mmPeriodTitle(info)), 32); err != nil {
+		return err
+	}
+	sub := fmt.Sprintf("客户：%s%s账期：%s 至 %s", info.CustomerName, mmSep, info.PeriodStart, info.PeriodEnd)
+	switch {
+	case len(convNotes) > 0:
+		sub += mmSep + strings.Join(convNotes, "；")
+	case len(sheets) > 1:
+		sub += mmSep + "国内与海外分别计价，不做币种合并"
+	case len(sheets) == 1:
+		sub += mmSep + fmt.Sprintf("币种：%s %s", mmCurrencyName(sheets[0].acc.Currency), sheets[0].acc.Currency)
+	}
+	if info.Version > 1 {
+		sub += mmSep + fmt.Sprintf("版本：v%d", info.Version)
+	}
+	if err := banner(2, st.sub, ncol, sub, 0); err != nil {
+		return err
+	}
+
+	row := 4
+	for i, a := range sheets {
+		ord := ""
+		if i < len(mmCNOrdinals) {
+			ord = mmCNOrdinals[i] + "、"
+		}
+		width := 6
+		if a.conv {
+			width = 8
+		}
+		if err := banner(row, st.section, width, fmt.Sprintf("%s%s（%s %s）", ord, a.acc.AccountLabel, mmCurrencyName(a.acc.Currency), a.acc.Currency), 0); err != nil {
+			return err
+		}
+		row++
+
+		unit := mmCurrencyUnit(a.acc.Currency)
+		hdr := []interface{}{
+			mmV(st.head, "接口密钥ID"), mmV(st.head, "接口密钥名称"), mmV(st.head, "明细行数"),
+			mmV(st.head, "结算原价（"+unit+"）"), mmV(st.head, "客户结算金额（"+unit+"）"), mmV(st.head, "综合折扣"),
+		}
+		if a.conv {
+			hdr = append(hdr, mmV(st.head, "汇率"), mmV(st.head, "折算后金额（"+mmCurrencyUnit(a.acc.SettleCurrency)+"）"))
+		}
+		if err := sw.SetRow(mmCellName(1, row), hdr); err != nil {
+			return err
+		}
+		row++
+
+		// 按 Key 汇总用 SUMPRODUCT 做文本精确匹配。不能用 SUMIF / COUNTIF：它们会把 19 位的 Key ID
+		// 当数字比较，只认前 15 位，两个相近的 Key 会被算到一起。
+		q := strings.ReplaceAll(a.sheet, "'", "''")
+		rng := func(col string) string {
+			return fmt.Sprintf("'%s'!$%s$%d:$%s$%d", q, col, a.first, col, a.last)
+		}
+		firstKey := row
+		for _, k := range a.keys {
+			cells := []interface{}{
+				mmV(st.sCenter, k.id), mmV(st.sText, k.name),
+				mmF(st.sInt, fmt.Sprintf("SUMPRODUCT((%s=A%d)*1)", rng("B"), row), MMDecFromInt(int64(k.rows))),
+				mmF(st.sMoney, fmt.Sprintf("SUMPRODUCT((%s=A%d)*%s)", rng("B"), row, rng("J")), k.list),
+				mmF(st.sMoney, fmt.Sprintf("SUMPRODUCT((%s=A%d)*%s)", rng("B"), row, rng("L")), k.settle),
+				mmF(st.sRate, fmt.Sprintf("IF(D%d=0,0,E%d/D%d)", row, row, row), mmRatio(k.settle, k.list)),
+			}
+			if a.conv {
+				cells = append(cells, mmV(st.sFx, fx.Float64()), mmF(st.sMoney, fmt.Sprintf("E%d*G%d", row, row), k.settle.Mul(fx)))
+			}
+			if err := sw.SetRow(mmCellName(1, row), cells); err != nil {
+				return err
+			}
+			row++
+		}
+
+		tot := []interface{}{mmV(st.tLabel, "小计"), mmV(st.tLabel, nil)}
+		if len(a.keys) > 0 {
+			sum := func(col string) string { return fmt.Sprintf("SUM(%s%d:%s%d)", col, firstKey, col, row-1) }
+			tot = append(tot,
+				mmF(st.tInt, sum("C"), MMDecFromInt(int64(len(a.normal)))),
+				mmF(st.tMoney, sum("D"), a.list),
+				mmF(st.tMoney, sum("E"), a.settle),
+				mmF(st.tRate, fmt.Sprintf("IF(D%d=0,0,E%d/D%d)", row, row, row), mmRatio(a.settle, a.list)))
+		} else {
+			tot = append(tot, mmV(st.tInt, 0), mmV(st.tMoney, 0), mmV(st.tMoney, 0), mmV(st.tRate, 0))
+		}
+		if a.conv {
+			tot = append(tot, mmV(st.tFx, fx.Float64()), mmF(st.tMoney, fmt.Sprintf("E%d*G%d", row, row), a.settle.Mul(fx)))
+		}
+		if err := sw.SetRow(mmCellName(1, row), tot); err != nil {
+			return err
+		}
+		if err := sw.MergeCell(mmCellName(1, row), mmCellName(2, row)); err != nil {
+			return err
+		}
+		row++
+
+		if len(a.adjust) > 0 {
+			cells := []interface{}{
+				mmV(st.sText, "调账 / 退款（单独列示，不计入小计）"), mmV(st.sText, nil),
+				mmV(st.sInt, len(a.adjust)),
+				mmF(st.sMoney, fmt.Sprintf("'%s'!J%d", q, a.adjTotalRow), a.adjList),
+				mmF(st.sMoney, fmt.Sprintf("'%s'!L%d", q, a.adjTotalRow), a.adjSettle),
+				mmV(st.sRate, nil),
+			}
+			if err := sw.SetRow(mmCellName(1, row), cells); err != nil {
+				return err
+			}
+			if err := sw.MergeCell(mmCellName(1, row), mmCellName(2, row)); err != nil {
+				return err
+			}
+			row++
+		}
+		row++
+	}
+
+	note := "核对说明：① 明细表每一行「客户结算金额 = 结算原价 × 客户折扣」；② 本表各接口密钥的行数与金额，按接口密钥ID从对应明细表汇总；" +
+		"③ 小计为各接口密钥之和，综合折扣 = 客户结算金额 ÷ 结算原价。以上单元格均为公式，可点开查看并自行验算。"
+	if err := banner(row, st.note, ncol, note, 30); err != nil {
+		return err
+	}
+	return sw.Flush()
 }
 
-// mmScanWorkbook 扫描整本 xlsx 的所有文本单元格（接口密钥名称列是客户自己的命名，不在扫描范围内）。
-func mmScanWorkbook(data []byte) ([]string, error) {
+func mmWriteDetailSheet(f *excelize.File, st *mmBillStyles, info MMBatchInfo, a *mmAccSheet, fx MMDec) error {
+	sw, err := f.NewStreamWriter(a.sheet)
+	if err != nil {
+		return err
+	}
+	ncol := len(mmCustomerHeaders)
+	if a.conv {
+		ncol += 2
+	}
+	for i, w := range []float64{13, 23, 24, 10, 20, 28, 22, 22, 22, 15, 10, 16, 10, 16}[:ncol] {
+		if err := sw.SetColWidth(i+1, i+1, w); err != nil {
+			return err
+		}
+	}
+	if err := sw.SetPanes(&excelize.Panes{Freeze: true, YSplit: mmDetailHeadRow,
+		TopLeftCell: mmCellName(1, mmDetailFirstRow), ActivePane: "bottomLeft"}); err != nil {
+		return err
+	}
+	lastCol := mmColName(ncol)
+	banner := func(row, style int, text string, height float64) error {
+		cells := append([]interface{}{mmV(style, text)}, mmBlanks(style, ncol-1)...)
+		var opts []excelize.RowOpts
+		if height > 0 {
+			opts = append(opts, excelize.RowOpts{Height: height})
+		}
+		if err := sw.SetRow(mmCellName(1, row), cells, opts...); err != nil {
+			return err
+		}
+		return sw.MergeCell(mmCellName(1, row), fmt.Sprintf("%s%d", lastCol, row))
+	}
+
+	if err := banner(1, st.titleSm, info.CustomerName+" MiniMax 消耗账单明细", 28); err != nil {
+		return err
+	}
+	sub := fmt.Sprintf("账期：%s 至 %s%s币种：%s %s%s客户：%s", info.PeriodStart, info.PeriodEnd, mmSep,
+		mmCurrencyName(a.acc.Currency), a.acc.Currency, mmSep, info.CustomerName)
+	if a.conv {
+		sub += mmSep + fmt.Sprintf("按汇率 %s 折算为 %s 结算", fx.Trim(6), a.acc.SettleCurrency)
+	}
+	if err := banner(2, st.sub, sub, 0); err != nil {
+		return err
+	}
+
+	hdr := make([]interface{}, 0, ncol)
+	for _, h := range mmCustomerHeaders {
+		hdr = append(hdr, mmV(st.head, h))
+	}
+	if a.conv {
+		hdr = append(hdr, mmV(st.head, "汇率"), mmV(st.head, "折算后金额"))
+	}
+	if err := sw.SetRow(mmCellName(1, mmDetailHeadRow), hdr, excelize.RowOpts{Height: 36}); err != nil {
+		return err
+	}
+
+	qty := func(d MMDec) excelize.Cell {
+		if d.Equal(d.Round(0)) {
+			return mmV(st.dQty, d.Float64())
+		}
+		return mmV(st.dQtyFrac, d.Float64())
+	}
+	writeLine := func(r int, l MMBillLine) error {
+		cells := []interface{}{
+			mmV(st.dCenter, l.BizDate), mmV(st.dCenter, l.KeyID), mmV(st.dText, l.KeyDisplay), mmV(st.dCenter, a.acc.AccountLabel),
+			mmV(st.dText, l.Method), mmV(st.dText, l.Model),
+			qty(l.InQty), qty(l.OutQty), qty(l.TotalQty),
+			mmV(st.dMoney, l.List.Float64()), mmV(st.dDisc, l.Q.Float64()),
+			mmF(st.dMoney, fmt.Sprintf("J%d*K%d", r, r), l.List.Mul(l.Q)),
+		}
+		if a.conv {
+			cells = append(cells, mmV(st.dFx, fx.Float64()), mmF(st.dMoney, fmt.Sprintf("L%d*M%d", r, r), l.List.Mul(l.Q).Mul(fx)))
+		}
+		return sw.SetRow(mmCellName(1, r), cells)
+	}
+	// 合计 / 小计行：A~I 合并成标签，J、L 对上方数据行求和。
+	totalRow := func(r int, label string, first, last int, list, settle MMDec, withRate bool) error {
+		cells := append([]interface{}{mmV(st.tLabel, label)}, mmBlanks(st.tLabel, 8)...)
+		if last >= first {
+			cells = append(cells, mmF(st.tMoney, fmt.Sprintf("SUM(J%d:J%d)", first, last), list))
+			if withRate {
+				cells = append(cells, mmF(st.tRate, fmt.Sprintf("IF(J%d=0,0,L%d/J%d)", r, r, r), mmRatio(settle, list)))
+			} else {
+				cells = append(cells, mmV(st.tRate, nil))
+			}
+			cells = append(cells, mmF(st.tMoney, fmt.Sprintf("SUM(L%d:L%d)", first, last), settle))
+		} else {
+			cells = append(cells, mmV(st.tMoney, 0), mmV(st.tRate, nil), mmV(st.tMoney, 0))
+		}
+		if a.conv {
+			cells = append(cells, mmV(st.tFx, fx.Float64()), mmF(st.tMoney, fmt.Sprintf("L%d*M%d", r, r), settle.Mul(fx)))
+		}
+		if err := sw.SetRow(mmCellName(1, r), cells); err != nil {
+			return err
+		}
+		return sw.MergeCell(mmCellName(1, r), mmCellName(9, r))
+	}
+
+	for i, l := range a.normal {
+		if err := writeLine(a.first+i, l); err != nil {
+			return err
+		}
+	}
+	if err := totalRow(a.totalRow, "合计", a.first, a.last, a.list, a.settle, true); err != nil {
+		return err
+	}
+	if len(a.adjust) > 0 {
+		if err := banner(a.adjTitleRow, st.section, "调账 / 退款（单独列示，不计入上方合计）", 0); err != nil {
+			return err
+		}
+		for i, l := range a.adjust {
+			if err := writeLine(a.adjFirst+i, l); err != nil {
+				return err
+			}
+		}
+		if err := totalRow(a.adjTotalRow, "调账小计", a.adjFirst, a.adjLast, a.adjList, a.adjSettle, false); err != nil {
+			return err
+		}
+	}
+	return sw.Flush()
+}
+
+// mmScanWorkbook 扫描整本 xlsx 的所有单元格。接口密钥名称列与客户名称是客户自己的命名，不在扫描范围内。
+func mmScanWorkbook(data []byte, ignore ...string) ([]string, error) {
 	f, err := excelize.OpenReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
@@ -288,18 +665,23 @@ func mmScanWorkbook(data []byte) ([]string, error) {
 		}
 		skipCol := -1
 		for ri, row := range rows {
-			if ri == 0 {
-				for ci, c := range row {
-					if c == "接口密钥名称" {
-						skipCol = ci
-					}
+			isHeader := false
+			for ci, c := range row {
+				if c == "接口密钥名称" {
+					skipCol, isHeader = ci, true
 				}
 			}
 			for ci, c := range row {
-				if ci == skipCol && ri > 0 {
+				if ci == skipCol && !isHeader {
 					continue
 				}
-				for _, w := range MMScanSensitive(c) {
+				text := c
+				for _, ig := range ignore {
+					if ig != "" {
+						text = strings.ReplaceAll(text, ig, "")
+					}
+				}
+				for _, w := range MMScanSensitive(text) {
 					hits = append(hits, fmt.Sprintf("%s 第%d行第%d列「%s」含「%s」", sheet, ri+1, ci+1, c, w))
 				}
 			}

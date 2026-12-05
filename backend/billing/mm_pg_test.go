@@ -639,8 +639,8 @@ func TestPGMMBillingEndToEnd(t *testing.T) {
 	assert.Equal(t, []string{"按Key汇总", "国内明细", "海外明细"}, xf.GetSheetList())
 	rows, err := xf.GetRows("国内明细")
 	require.NoError(t, err)
-	assert.Equal(t, mmCustomerColumns, rows[0][:12])
-	assert.Equal(t, keyDataeyes, rows[1][1], "Key ID 以字符串导出")
+	assert.Equal(t, mmCustomerHeaders, rows[mmDetailHeadRow-1][:12])
+	assert.Equal(t, keyDataeyes, rows[mmDetailFirstRow-1][1], "Key ID 以字符串导出")
 	assert.Equal(t, "数眼_2026-11_MiniMax消耗账单_v2.xlsx", MMCustomerExportName(v2.Info))
 	assert.Contains(t, MMBillSummaryText(v2), "v2")
 
