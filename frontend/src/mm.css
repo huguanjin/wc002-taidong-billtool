@@ -138,6 +138,17 @@
   background: #f4f7ff;
   font-weight: 600;
 }
+.mm-table tr.sub td {
+  background: #fafbfd;
+}
+.mm-table tr.sub.bad td {
+  background: #fff3f3;
+}
+.mm-sub-mark {
+  color: #777;
+  padding-left: 14px;
+  white-space: nowrap;
+}
 .mm-scroll {
   max-height: 420px;
   overflow: auto;

@@ -655,35 +655,71 @@ func SaveMMSeriesRules(cfg PGConfig, ownerType string, customerID int64, seriesC
 }
 
 // DeleteMMRule 删除规则（审计里保留删除前的内容）。
-func DeleteMMRule(cfg PGConfig, id int64, actor string) error {
+//
+// 子规则挂在「同一目标的总折扣」下面：删掉某目标最后一条总折扣时，它名下的子规则会变成没有总折扣兜底的孤儿
+// （子规则到期后该目标就走原价）。所以这种情况必须显式 cascade=true 连同子规则一起删，否则拒绝。
+func DeleteMMRule(cfg PGConfig, id int64, cascade bool, actor string) (int, error) {
 	db, err := mmOpen(cfg)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer db.Close()
 	tx, err := db.Begin()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query(mmRuleSelect+" WHERE id=$1 FOR UPDATE", id)
+	if err := lockMMRules(tx); err != nil {
+		return 0, err
+	}
+	rows, err := tx.Query(mmRuleSelect+" WHERE id=$1", id)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	old, err := scanMMRules(rows)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if len(old) == 0 {
-		return fmt.Errorf("折扣规则不存在（可能已被删除）")
+		return 0, fmt.Errorf("折扣规则不存在（可能已被删除）")
 	}
-	if _, err := tx.Exec(`DELETE FROM mm_discount_rule WHERE id=$1`, id); err != nil {
-		return fmt.Errorf("删除折扣规则失败: %w", err)
+	r := old[0]
+	doomed := []MMRule{r}
+	if mmKindOf(r.Kind) == MMKindBase {
+		rows, err := tx.Query(mmRuleSelect+" WHERE owner_type=$1 AND customer_id=$2 AND scope=$3 AND target=$4 AND id<>$5 ORDER BY id",
+			r.OwnerType, r.CustomerID, r.Scope, r.Target, r.ID)
+		if err != nil {
+			return 0, err
+		}
+		siblings, err := scanMMRules(rows)
+		if err != nil {
+			return 0, err
+		}
+		otherBase := false
+		var overrides []MMRule
+		for _, s := range siblings {
+			if mmKindOf(s.Kind) == MMKindBase {
+				otherBase = true
+			} else {
+				overrides = append(overrides, s)
+			}
+		}
+		if !otherBase && len(overrides) > 0 {
+			if !cascade {
+				return 0, fmt.Errorf("该规则下还有 %d 条子规则，删除它会让子规则失去总折扣；请确认连同子规则一起删除", len(overrides))
+			}
+			doomed = append(doomed, overrides...)
+		}
 	}
-	if err := mmAudit(tx, actor, "rule.delete", fmt.Sprintf("rule#%d", id), mmRuleAudit(old[0]), nil); err != nil {
-		return err
+	for _, d := range doomed {
+		if _, err := tx.Exec(`DELETE FROM mm_discount_rule WHERE id=$1`, d.ID); err != nil {
+			return 0, fmt.Errorf("删除折扣规则失败: %w", err)
+		}
+		if err := mmAudit(tx, actor, "rule.delete", fmt.Sprintf("rule#%d", d.ID), mmRuleAudit(d), nil); err != nil {
+			return 0, err
+		}
 	}
-	return tx.Commit()
+	return len(doomed), tx.Commit()
 }
 
 // ---------- 复制 ----------

@@ -6,7 +6,8 @@ import { groupDigits, mmApi, mmPost, mmQuery, prevMonth } from './mmApi'
 // 折扣维护。官方（达夫总）折扣与客户折扣共用这一个组件，靠 ownerType 区分：
 //   official → 官方折扣：只能按模型 / 系列；
 //   customer → 客户折扣：额外支持「客户默认折扣」，并展示与官方折扣的对比（倒挂预警）。
-// 规则匹配优先级：模型级 > 系列级 > 默认；同一目标日期区间不允许重叠（保存即报错）。
+// 每个模型 / 系列一条长期规则；临时调整作为「子规则」挂在它下面（子规则优先，到期自动恢复）。
+// 规则匹配优先级：子规则 > 模型级 > 系列级 > 默认；同一目标同类规则的日期区间不允许重叠（保存即报错）。
 
 const props = defineProps({ ownerType: { type: String, default: 'official' } })
 const emit = defineEmits(['unauthorized'])
@@ -25,7 +26,6 @@ const message = ref('')
 const scopeFilter = ref('')
 const queryText = ref('')
 const stateFilter = ref('')
-const viewMode = ref('list')
 
 const scopeLabel = { model: '模型', series: '系列', default: '默认' }
 const stateLabel = { active: '生效中', expired: '已过期', future: '未生效' }
@@ -84,17 +84,28 @@ const shownRules = computed(() => {
 
 const invertedCount = computed(() => rules.value.filter((r) => r.inverted).length)
 
-// 时间轴：按目标分组，组内按生效日期排序，月中变更一目了然。
-const timelineGroups = computed(() => {
+const byStart = (a, b) => (a.startDate < b.startDate ? -1 : a.startDate > b.startDate ? 1 : a.id - b.id)
+const groupKey = (r) => r.scope + ':' + r.target
+const scopeOrder = { default: 0, series: 1, model: 2 }
+
+// 按目标分组：每个模型 / 系列一行长期折扣，它的子规则（临时调整）按生效日期排在下面。
+const ruleGroups = computed(() => {
   const map = new Map()
   for (const r of shownRules.value) {
-    const key = r.scope + ':' + r.target
-    if (!map.has(key)) map.set(key, { key, scope: r.scope, target: r.target || '（客户默认）', segs: [] })
-    map.get(key).segs.push(r)
+    const key = groupKey(r)
+    if (!map.has(key)) map.set(key, { key, scope: r.scope, target: r.target, label: r.target || '客户默认折扣', bases: [], subs: [] })
+    const g = map.get(key)
+    if (r.kind === 'override') g.subs.push(r)
+    else g.bases.push(r)
   }
   const out = [...map.values()]
-  for (const g of out) g.segs.sort((a, b) => (a.startDate < b.startDate ? -1 : a.startDate > b.startDate ? 1 : 0))
-  out.sort((a, b) => (a.scope + a.target < b.scope + b.target ? -1 : 1))
+  for (const g of out) {
+    g.bases.sort(byStart)
+    g.subs.sort(byStart)
+    g.baseCount = g.bases.length
+    g.rows = g.bases.map((rule) => ({ rule, sub: false })).concat(g.subs.map((rule) => ({ rule, sub: true })))
+  }
+  out.sort((a, b) => scopeOrder[a.scope] - scopeOrder[b.scope] || (a.target < b.target ? -1 : a.target > b.target ? 1 : 0))
   return out
 })
 
@@ -121,8 +132,18 @@ const targetChoices = computed(() => {
   return []
 })
 
-// 新增时模型 / 系列可多选；编辑已有规则时目标固定，仍是单选。
-const multiTarget = computed(() => draft.value.id === 0 && draft.value.scope !== 'default')
+// 新增长期折扣时模型 / 系列可多选；编辑已有规则、新建子规则时目标固定。
+const isSub = computed(() => draft.value.kind === 'override')
+const multiTarget = computed(() => draft.value.id === 0 && draft.value.scope !== 'default' && !isSub.value)
+// 子规则表单里展示它挂在哪条长期折扣下面。
+const parentText = computed(() => {
+  if (!isSub.value) return ''
+  const d = draft.value
+  const name = d.scope === 'default' ? '客户默认折扣' : `${scopeLabel[d.scope]}「${d.target}」`
+  const bases = rules.value.filter((r) => r.kind !== 'override' && r.scope === d.scope && r.target === d.target)
+  const cur = bases.find((r) => r.state === 'active') || bases[0]
+  return cur ? `${name}，长期折扣 ${cur.discount}` : `${name}（还没有长期折扣）`
+})
 const filteredTargetChoices = computed(() => {
   const kw = targetFilter.value.trim().toLowerCase()
   return targetChoices.value.filter((t) => !kw || t.label.toLowerCase().includes(kw))
@@ -146,6 +167,19 @@ function openCreate() {
   message.value = ''
   draft.value = emptyDraft()
   targetFilter.value = ''
+  showForm.value = true
+}
+// 给只有子规则的目标补一条长期折扣。
+function openCreateFor(g) {
+  openCreate()
+  draft.value.scope = g.scope
+  if (g.scope !== 'default') draft.value.targets = [g.target]
+}
+// 在某条长期折扣下新建子规则：目标沿用，只需填折扣和起止日期。
+function openSub(g) {
+  formError.value = ''
+  message.value = ''
+  draft.value = { ...emptyDraft(), scope: g.scope, kind: 'override', target: g.target }
   showForm.value = true
 }
 function openEdit(r) {
@@ -175,6 +209,10 @@ async function saveRule() {
     return
   }
   const owner = { ownerType: props.ownerType, customerId: isCustomer.value ? customerId.value : 0 }
+  if (isSub.value && (!draft.value.startDate || !draft.value.endDate)) {
+    formError.value = '子规则必须填写生效开始日期和结束日期'
+    return
+  }
   saving.value = true
   try {
     if (multiTarget.value) {
@@ -182,20 +220,16 @@ async function saveRule() {
         formError.value = `请至少选择一个${draft.value.scope === 'model' ? '模型' : '系列'}`
         return
       }
-      if (draft.value.kind === 'override' && (!draft.value.startDate || !draft.value.endDate)) {
-        formError.value = '子规则（临时优惠）必须填写生效开始日期和结束日期'
-        return
-      }
       const d = draft.value
       const data = await mmPost(
         '/api/mm/rules/batch',
-        { ...owner, scope: d.scope, kind: d.kind, targets: d.targets, discount: d.discount, startDate: d.startDate, endDate: d.endDate, note: d.note },
+        { ...owner, scope: d.scope, kind: 'base', targets: d.targets, discount: d.discount, startDate: d.startDate, endDate: d.endDate, note: d.note },
         unauth,
       )
       message.value = `已新增 ${data.created} 条规则`
     } else {
       await mmPost('/api/mm/rules/save', { ...draft.value, ...owner }, unauth)
-      message.value = draft.value.id > 0 ? '已更新规则' : '已新增规则'
+      message.value = (draft.value.id > 0 ? '已更新' : '已新增') + (isSub.value ? '子规则' : '规则')
     }
     closeForm()
     await loadRules()
@@ -210,10 +244,17 @@ async function deleteRule(r) {
   error.value = ''
   message.value = ''
   const name = r.target || '客户默认折扣'
-  if (!window.confirm(`删除规则：${scopeLabel[r.scope]}「${name}」折扣 ${r.discount}（${rangeText(r)}）？\n已出账的账单快照不受影响。`)) return
+  const isOverride = r.kind === 'override'
+  // 删最后一条长期折扣时，它名下的子规则会一并删除（子规则不能脱离长期折扣单独存在）。
+  const siblings = rules.value.filter((x) => x.id !== r.id && groupKey(x) === groupKey(r))
+  const orphanSubs = !isOverride && !siblings.some((x) => x.kind !== 'override') ? siblings.filter((x) => x.kind === 'override').length : 0
+  let tip = `删除${isOverride ? '子规则' : '规则'}：${scopeLabel[r.scope]}「${name}」折扣 ${r.discount}（${rangeText(r)}）？`
+  if (orphanSubs > 0) tip += `\n\n它下面的 ${orphanSubs} 条子规则会一并删除。`
+  tip += '\n已出账的账单快照不受影响。'
+  if (!window.confirm(tip)) return
   try {
-    await mmPost('/api/mm/rules/delete', { id: r.id }, unauth)
-    message.value = '已删除规则'
+    const data = await mmPost('/api/mm/rules/delete', { id: r.id, cascade: orphanSubs > 0 }, unauth)
+    message.value = data.count > 1 ? `已删除规则及其 ${data.count - 1} 条子规则` : '已删除'
     await loadRules()
   } catch (err) {
     error.value = '删除失败：' + err.message
@@ -222,13 +263,13 @@ async function deleteRule(r) {
 
 // ---------- 按系列批量 ----------
 const showBatch = ref(false)
-const batch = ref({ seriesCode: '', kind: 'base', discount: '', startDate: '', endDate: '', note: '' })
+const batch = ref({ seriesCode: '', discount: '', startDate: '', endDate: '', note: '' })
 const batchError = ref('')
 
 function openBatch() {
   batchError.value = ''
   message.value = ''
-  batch.value = { seriesCode: '', kind: 'base', discount: '', startDate: '', endDate: '', note: '' }
+  batch.value = { seriesCode: '', discount: '', startDate: '', endDate: '', note: '' }
   showBatch.value = true
 }
 
@@ -454,11 +495,9 @@ defineExpose({ loadRules })
           <option value="expired">已过期</option>
         </select>
         <input v-model="queryText" type="text" class="mm-input" placeholder="按目标关键字筛选" />
-        <label><input v-model="viewMode" type="radio" value="list" /> 列表</label>
-        <label><input v-model="viewMode" type="radio" value="timeline" /> 时间轴</label>
       </div>
       <p class="mm-hint">
-        匹配优先级：子规则（临时优惠）高于任何总折扣；同类内 模型级 &gt; 系列级 &gt; 默认。总折扣长期有效、开始日期可留空；官方偶尔的短期优惠建「子规则」，到期后自动回到总折扣，不用把总折扣拆成多段。同一目标同类规则的生效区间不能重叠；折扣 1.00 = 原价。
+        每个模型 / 系列建一条规则即可，默认长期有效。某段时间官方有临时调整时，点该规则右侧的「+ 子规则」填折扣和起止日期：子规则在这几天内优先生效，到期自动恢复，原规则不用改。优先级：子规则 &gt; 模型级 &gt; 系列级 &gt; 默认；折扣 1.00 = 原价。
       </p>
       <span class="mm-ok" v-if="message">{{ message }}</span>
       <p class="mm-error" v-if="error">{{ error }}</p>
@@ -467,18 +506,16 @@ defineExpose({ loadRules })
         ⚠ 有 {{ invertedCount }} 条客户折扣的价格系数低于官方折扣（客户付的比官方成本还少，即倒挂），请核对。
       </p>
 
-      <div class="mm-scroll" v-if="viewMode === 'list' && shownRules.length > 0">
+      <div class="mm-scroll" style="max-height: 640px" v-if="ruleGroups.length > 0">
         <table class="mm-table">
           <thead>
             <tr>
               <th>范围</th>
               <th>目标（模型 / 系列）</th>
-              <th>类型</th>
               <th>所属系列</th>
               <th class="num">折扣</th>
               <th>生效区间</th>
               <th>状态</th>
-              <th class="num">优先级</th>
               <th v-if="isCustomer" class="num">官方折扣</th>
               <th v-if="isCustomer" class="num">差（客户−官方）</th>
               <th v-if="isCustomer" class="num">每 100 原价：客户付 / 官方成本</th>
@@ -489,64 +526,45 @@ defineExpose({ loadRules })
             </tr>
           </thead>
           <tbody>
-            <tr v-for="r in shownRules" :key="r.id" :class="{ bad: r.inverted }">
-              <td>{{ scopeLabel[r.scope] }}</td>
-              <td>{{ r.target || '客户默认折扣' }}</td>
-              <td>
-                <span class="mm-badge warn" v-if="r.kind === 'override'">子规则</span>
-                <span class="mm-badge" v-else>总折扣</span>
-              </td>
-              <td>{{ r.seriesCode }}</td>
-              <td class="num"><strong>{{ r.discount }}</strong></td>
-              <td>{{ rangeText(r) }}</td>
-              <td><span class="mm-badge" :class="r.state === 'active' ? 'ok' : ''">{{ stateLabel[r.state] }}</span></td>
-              <td class="num">{{ r.priority }}</td>
-              <td v-if="isCustomer" class="num">{{ r.officialDiscount || '—' }}<div class="mm-hint" v-if="r.officialNote">{{ r.officialNote }}</div></td>
-              <td v-if="isCustomer" class="num">
-                {{ r.spread || '—' }}
-                <div class="mm-badge bad" v-if="r.inverted">倒挂（{{ r.invertedFrom }} 起）</div>
-              </td>
-              <td v-if="isCustomer" class="num">{{ r.custPer100 ? r.custPer100 + ' / ' + r.officialPer100 : '—' }}</td>
-              <td>{{ r.updatedAt }}</td>
-              <td>{{ r.updatedBy }}</td>
-              <td>{{ r.note }}</td>
-              <td class="ops">
-                <button type="button" class="mm-link" @click="openEdit(r)">编辑</button>
-                <button type="button" class="mm-link danger" @click="deleteRule(r)">删除</button>
-              </td>
-            </tr>
+            <template v-for="g in ruleGroups" :key="g.key">
+              <tr v-if="g.baseCount === 0" class="warn">
+                <td>{{ scopeLabel[g.scope] }}</td>
+                <td><strong>{{ g.label }}</strong></td>
+                <td :colspan="isCustomer ? 10 : 7">只有子规则、没有长期折扣：子规则日期之外这个目标没有本级折扣。</td>
+                <td class="ops"><button type="button" class="mm-link" @click="openCreateFor(g)">补长期折扣</button></td>
+              </tr>
+              <tr v-for="row in g.rows" :key="row.rule.id" :class="{ bad: row.rule.inverted, sub: row.sub }">
+                <td>{{ row.sub ? '' : scopeLabel[g.scope] }}</td>
+                <td>
+                  <span class="mm-sub-mark" v-if="row.sub">└ 子规则</span>
+                  <strong v-else>{{ g.label }}</strong>
+                </td>
+                <td>{{ row.sub ? '' : row.rule.seriesCode }}</td>
+                <td class="num"><strong>{{ row.rule.discount }}</strong></td>
+                <td>{{ rangeText(row.rule) }}</td>
+                <td><span class="mm-badge" :class="row.rule.state === 'active' ? 'ok' : ''">{{ stateLabel[row.rule.state] }}</span></td>
+                <td v-if="isCustomer" class="num">
+                  {{ row.rule.officialDiscount || '—' }}
+                  <div class="mm-hint" v-if="row.rule.officialNote">{{ row.rule.officialNote }}</div>
+                </td>
+                <td v-if="isCustomer" class="num">
+                  {{ row.rule.spread || '—' }}
+                  <div class="mm-badge bad" v-if="row.rule.inverted">倒挂（{{ row.rule.invertedFrom }} 起）</div>
+                </td>
+                <td v-if="isCustomer" class="num">{{ row.rule.custPer100 ? row.rule.custPer100 + ' / ' + row.rule.officialPer100 : '—' }}</td>
+                <td>{{ row.rule.updatedAt }}</td>
+                <td>{{ row.rule.updatedBy }}</td>
+                <td>{{ row.rule.note }}</td>
+                <td class="ops">
+                  <button type="button" class="mm-link" v-if="!row.sub" @click="openSub(g)">+ 子规则</button>
+                  <button type="button" class="mm-link" @click="openEdit(row.rule)">编辑</button>
+                  <button type="button" class="mm-link danger" @click="deleteRule(row.rule)">删除</button>
+                </td>
+              </tr>
+            </template>
           </tbody>
         </table>
-      </div>
-
-      <div class="mm-scroll" v-if="viewMode === 'timeline' && timelineGroups.length > 0">
-        <table class="mm-table">
-          <thead>
-            <tr>
-              <th>范围</th>
-              <th>目标</th>
-              <th>时间轴（按生效日期先后）</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="g in timelineGroups" :key="g.key">
-              <td>{{ scopeLabel[g.scope] }}</td>
-              <td>{{ g.target }}</td>
-              <td>
-                <div v-for="seg in g.segs" :key="seg.id">
-                  <span class="mm-badge" :class="seg.state === 'active' ? 'ok' : ''">{{ stateLabel[seg.state] }}</span>
-                  <span class="mm-badge warn" v-if="seg.kind === 'override'">子规则</span>
-                  <span class="mm-badge" v-else>总折扣</span>
-                  {{ rangeText(seg) }} → <strong>{{ seg.discount }}</strong>
-                  <span class="mm-badge bad" v-if="seg.inverted">倒挂</span>
-                  <span class="mm-hint" v-if="seg.note">　{{ seg.note }}</span>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <span class="mm-hint" v-if="shownRules.length === 0 && !loading">
+      </div>      <span class="mm-hint" v-if="shownRules.length === 0 && !loading">
         {{ isCustomer && !customerId ? '请先选择客户。' : '没有符合条件的规则。' }}
       </span>
     </div>
@@ -617,22 +635,20 @@ defineExpose({ loadRules })
     <div class="mm-mask" v-if="showForm">
       <div class="mm-modal" role="dialog" aria-modal="true">
         <div class="mm-modal-head">
-          <h3>{{ draft.id > 0 ? `编辑规则 #${draft.id}` : '新增规则' }}</h3>
+          <h3 v-if="isSub">{{ draft.id > 0 ? `编辑子规则 #${draft.id}` : '新建子规则' }}</h3>
+          <h3 v-else>{{ draft.id > 0 ? `编辑规则 #${draft.id}` : '新增规则' }}</h3>
           <button type="button" class="mm-modal-close" @click="closeForm" aria-label="关闭">×</button>
         </div>
         <div class="mm-modal-body">
+          <p v-if="isSub" style="font-size: 13px; margin: 10px 0 0">所属规则：<strong>{{ parentText }}</strong></p>
+          <p v-else-if="draft.id > 0" style="font-size: 13px; margin: 10px 0 0">
+            目标：<strong>{{ draft.scope === 'default' ? '客户默认折扣' : scopeLabel[draft.scope] + '「' + draft.target + '」' }}</strong>
+          </p>
           <div class="mm-grid">
-            <label>
+            <label v-if="!isSub && draft.id === 0">
               <span>范围</span>
               <select v-model="draft.scope" class="mm-select" @change="onScopeChange">
                 <option v-for="sc in scopeChoices" :key="sc" :value="sc">{{ sc === 'model' ? '按模型' : sc === 'series' ? '按系列' : '客户默认折扣（兜底）' }}</option>
-              </select>
-            </label>
-            <label v-if="draft.scope !== 'default' && !multiTarget">
-              <span>{{ draft.scope === 'model' ? '模型' : '系列' }}<em class="mm-req">*</em></span>
-              <select v-model="draft.target" class="mm-select">
-                <option value="">请选择…</option>
-                <option v-for="t in targetChoices" :key="t.value" :value="t.value">{{ t.label }}</option>
               </select>
             </label>
             <div v-if="multiTarget" style="grid-column: 1 / -1">
@@ -653,30 +669,26 @@ defineExpose({ loadRules })
                 </label>
                 <span class="mm-hint" v-if="filteredTargetChoices.length === 0">没有符合条件的选项</span>
               </div>
-              <span class="mm-hint">所选目标各建一条同折扣、同区间的规则；任何一个有日期冲突则整批不保存。</span>
+              <span class="mm-hint">所选目标各建一条同折扣的长期规则；任何一个与已有规则冲突则整批不保存。</span>
             </div>
             <label>
               <span>折扣（0.01 ~ 1.00，1.00 = 原价）<em class="mm-req">*</em></span>
               <input v-model="draft.discount" type="text" class="mm-input" placeholder="如 0.8" />
             </label>
             <label>
-              <span>规则类型</span>
-              <select v-model="draft.kind" class="mm-select">
-                <option value="base">总折扣（长期有效的常规折扣）</option>
-                <option value="override">子规则（短期优惠，优先于总折扣）</option>
-              </select>
-            </label>
-            <label>
-              <span>生效开始日期<em class="mm-req" v-if="draft.kind === 'override'">*</em><span class="mm-hint" v-else>（留空 = 一直有效）</span></span>
+              <span>生效开始日期<em class="mm-req" v-if="isSub">*</em><span class="mm-hint" v-else>（留空 = 一直有效）</span></span>
               <input v-model="draft.startDate" type="date" class="mm-input" />
             </label>
             <label>
-              <span>生效结束日期<em class="mm-req" v-if="draft.kind === 'override'">*</em><span class="mm-hint" v-else>（留空 = 长期有效）</span></span>
+              <span>生效结束日期<em class="mm-req" v-if="isSub">*</em><span class="mm-hint" v-else>（留空 = 长期有效）</span></span>
               <input v-model="draft.endDate" type="date" class="mm-input" />
             </label>
           </div>
-          <p class="mm-hint" v-if="draft.kind === 'override'">
-            子规则只在所填日期内盖过总折扣，到期自动回到总折扣，总折扣不用拆成多段；同一目标的子规则之间日期不能重叠。
+          <p class="mm-hint" v-if="isSub">
+            子规则只在所填日期内（含首尾两天）替代长期折扣，到期自动恢复，长期折扣不用改；同一规则下的子规则日期不能重叠。
+          </p>
+          <p class="mm-hint" v-else>
+            规则默认长期有效，日期一般不用填。某段时间有临时调整时，保存后在列表里点该规则的「+ 子规则」。
           </p>
           <label style="font-size: 13px; color: #444">
             备注
@@ -690,7 +702,6 @@ defineExpose({ loadRules })
         </div>
       </div>
     </div>
-
     <div class="mm-mask" v-if="showBatch">
       <div class="mm-modal" role="dialog" aria-modal="true">
         <div class="mm-modal-head">
@@ -712,18 +723,11 @@ defineExpose({ loadRules })
               <input v-model="batch.discount" type="text" class="mm-input" />
             </label>
             <label>
-              <span>规则类型</span>
-              <select v-model="batch.kind" class="mm-select">
-                <option value="base">总折扣</option>
-                <option value="override">子规则（短期优惠，优先于总折扣）</option>
-              </select>
-            </label>
-            <label>
-              <span>生效开始日期<em class="mm-req" v-if="batch.kind === 'override'">*</em><span class="mm-hint" v-else>（留空 = 一直有效）</span></span>
+              <span>生效开始日期<span class="mm-hint">（留空 = 一直有效）</span></span>
               <input v-model="batch.startDate" type="date" class="mm-input" />
             </label>
             <label>
-              <span>生效结束日期<em class="mm-req" v-if="batch.kind === 'override'">*</em><span class="mm-hint" v-else>（留空 = 长期）</span></span>
+              <span>生效结束日期<span class="mm-hint">（留空 = 长期）</span></span>
               <input v-model="batch.endDate" type="date" class="mm-input" />
             </label>
           </div>

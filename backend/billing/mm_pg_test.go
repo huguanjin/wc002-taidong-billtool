@@ -311,9 +311,7 @@ func TestPGMMOverrideRules(t *testing.T) {
 	cfg := testPG(t)
 	require.NoError(t, EnsureMMSchema(cfg))
 	require.NoError(t, EnsureMMSchema(cfg))
-	_, _, err := mmImportNovember(t, cfg, false)
-	require.NoError(t, err)
-	mmClassifyAll(t, cfg)
+	// 只用系列级规则（系列是建表时预置的），不依赖样板账单。
 	cust, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "数眼", Currency: "CNY", FxRate: "7.2"}, "tester")
 	require.NoError(t, err)
 
@@ -347,6 +345,18 @@ func TestPGMMOverrideRules(t *testing.T) {
 	assert.Equal(t, 1, cp.Count)
 	assert.Equal(t, MMKindOverride, cp.Created[0].Kind)
 	assert.Equal(t, "2026-12-20", cp.Created[0].StartDate)
+
+	// 删除总折扣：名下还有子规则时必须显式确认连带删除；单删子规则不受影响。
+	_, err = DeleteMMRule(cfg, base.ID, false, "tester")
+	assert.ErrorContains(t, err, "子规则")
+	n, err := DeleteMMRule(cfg, cp.Created[0].ID, false, "tester")
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	n, err = DeleteMMRule(cfg, base.ID, true, "tester")
+	require.NoError(t, err)
+	assert.Equal(t, 2, n, "总折扣 + 剩下的一条子规则")
+	assert.Equal(t, 0, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_discount_rule WHERE customer_id=$1`, cust.ID))
+	assert.Equal(t, 3, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_audit_log WHERE action='rule.delete'`), "连带删除的每条规则都留审计")
 }
 
 func TestPGMMSchemaRelaxesOldCustomerCurrencyConstraint(t *testing.T) {

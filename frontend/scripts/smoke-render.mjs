@@ -456,6 +456,35 @@ await scenario('MiniMax 管理 Key 弹窗：模糊搜索 date 能匹配 Dataeyes
   hasNot: ['wcnb'],
 })
 
+const MmRules = await loadSfc('MmRules.vue')
+const mmRule = (id, over = {}) => ({
+  id, ownerType: 'official', customerId: 0, scope: 'series', kind: 'base', target: 'Hailuo', discount: '0.2300',
+  startDate: '1970-01-01', endDate: '', priority: 20, note: '', state: 'active', seriesCode: '', updatedAt: '', updatedBy: 'admin', ...over,
+})
+await scenario('MiniMax 折扣维护：子规则挂在长期规则下面，只有子规则的目标给出提示', MmRules, {
+  rules: [
+    mmRule(1),
+    mmRule(2, { kind: 'override', discount: '0.1500', startDate: '2026-11-20', endDate: '2026-11-22', priority: 120, state: 'expired' }),
+    mmRule(3, { kind: 'override', target: 'M3', discount: '0.5000', startDate: '2026-11-01', endDate: '2026-11-03', priority: 120, state: 'expired' }),
+  ],
+}, {
+  has: ['Hailuo', '长期有效', '└ 子规则', '2026-11-20 ~ 2026-11-22', '+ 子规则', '只有子规则、没有长期折扣', '补长期折扣'],
+  hasNot: ['规则类型', '总折扣'],
+  regex: [[/Hailuo[\s\S]*0\.2300[\s\S]*0\.1500/, '子规则应排在它的长期规则之后']],
+})
+await scenario('MiniMax 折扣维护：新建子规则表单不选类型、不选目标', MmRules, {
+  rules: [mmRule(1)],
+  showForm: true,
+  draft: { id: 0, scope: 'series', kind: 'override', target: 'Hailuo', targets: [], discount: '', startDate: '', endDate: '', note: '' },
+}, {
+  has: ['新建子规则', '所属规则', '系列「Hailuo」，长期折扣 0.2300'],
+  hasNot: ['规则类型', '可多选'],
+})
+await scenario('MiniMax 折扣维护：新增规则表单没有类型选择', MmRules, { rules: [], showForm: true }, {
+  has: ['新增规则', '范围', '留空 = 一直有效'],
+  hasNot: ['规则类型', '所属规则'],
+})
+
 console.log('检查二：App.vue 各状态渲染')
 const App = await loadSfc('App.vue')
 

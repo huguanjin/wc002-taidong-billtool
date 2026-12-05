@@ -128,63 +128,109 @@ func TestMMNormalizeRuleOpenStartAndOverrideRequiresDates(t *testing.T) {
 	assert.Equal(t, 120, r.Priority)
 }
 
-func TestMMAcceptanceOverrideInNovember(t *testing.T) {
-	fx := loadNovFixture(t)
+// synthFixture 手工构造的小账单：这几个用例不依赖样板文件（样板不入库，缺了会被跳过）。
+// 客户 1 名下：国内 Key 有 M3 四天 + H3 一天，海外 Key 有 M3 两天；另有一个别家的 Key。
+func synthFixture() *novFixture {
+	fx := &novFixture{
+		modelSeries: map[string]string{"MiniMax-M3-512k": "M3", "MiniMax-H3-768P": "H3"},
+		keyOwner:    map[string]int64{keyDataeyes: 1, keyDataeyes11: 1, "2065349946021781603": 2},
+		keyNames:    map[string]string{keyDataeyes: "Dataeyes", keyDataeyes11: "dataeyes-112226", "2065349946021781603": "wcnb"},
+		totals:      map[string]MMDec{},
+		imports: []MMImportMeta{
+			{ID: 1, Account: MMAccountCN, Currency: "CNY", PeriodStart: "2026-11-01", PeriodEnd: "2026-11-30"},
+			{ID: 2, Account: MMAccountOS, Currency: "USD", PeriodStart: "2026-11-01", PeriodEnd: "2026-11-30"},
+		},
+	}
+	add := func(acc, cur, key, date, model, list string) {
+		l := MMLine{ID: int64(len(fx.lines) + 1), ImportID: 1, SrcRow: len(fx.lines) + 8, BizDate: date, KeyID: key, KeyNameRaw: fx.keyNames[key],
+			Method: "chatcompletion-v2", Model: model, List: MustMMDec(list), Disc: MustMMDec(list).Mul(MustMMDec("0.5")),
+			Flag: "normal", Account: acc, Currency: cur}
+		if acc == MMAccountOS {
+			l.ImportID = 2
+		}
+		fx.lines = append(fx.lines, l)
+		fx.totals[acc] = fx.totals[acc].Add(l.List)
+	}
+	add(MMAccountCN, "CNY", keyDataeyes, "2026-11-19", "MiniMax-M3-512k", "100")
+	add(MMAccountCN, "CNY", keyDataeyes, "2026-11-20", "MiniMax-M3-512k", "200")
+	add(MMAccountCN, "CNY", keyDataeyes, "2026-11-21", "MiniMax-H3-768P", "40")
+	add(MMAccountCN, "CNY", keyDataeyes, "2026-11-22", "MiniMax-M3-512k", "50")
+	add(MMAccountCN, "CNY", keyDataeyes, "2026-11-23", "MiniMax-M3-512k", "10")
+	add(MMAccountCN, "CNY", "2065349946021781603", "2026-11-10", "MiniMax-M3-512k", "5")
+	add(MMAccountOS, "USD", keyDataeyes11, "2026-11-21", "MiniMax-M3-512k", "30")
+	add(MMAccountOS, "USD", keyDataeyes11, "2026-11-25", "MiniMax-M3-512k", "70")
+	return fx
+}
+
+func TestMMOverrideAppliesOnlyWithinItsDates(t *testing.T) {
+	fx := synthFixture()
 	ov := rule(7, MMOwnerCustomer, 1, MMScopeSeries, "M3", "0.60", "2026-11-20", "2026-11-22")
 	ov.Kind, ov.Priority = MMKindOverride, MMRulePriority(MMKindOverride, MMScopeSeries)
 	p, err := MMComputeBill(fx.input(append(shuyanRules(), ov)))
 	require.NoError(t, err)
-	in, out := 0, 0
+	got := map[string]string{}
 	for _, l := range p.Lines {
-		if l.SeriesCode != "M3" {
-			continue
-		}
-		if l.BizDate >= "2026-11-20" && l.BizDate <= "2026-11-22" {
-			in++
-			assert.Equal(t, "0.6", l.Q.Trim(4), l.BizDate)
-		} else {
-			out++
-			assert.Equal(t, "0.8", l.Q.Trim(4), l.BizDate)
-		}
+		got[l.Account+" "+l.BizDate] = l.Q.Trim(4)
 	}
-	assert.Greater(t, in, 0)
-	assert.Greater(t, out, 0)
+	assert.Equal(t, map[string]string{
+		"cn 2026-11-19": "0.8",  // 子规则之前：长期折扣
+		"cn 2026-11-20": "0.6",  // 子规则首日
+		"cn 2026-11-21": "0.85", // H3 不在这条子规则的系列里
+		"cn 2026-11-22": "0.6",  // 子规则末日（含）
+		"cn 2026-11-23": "0.8",  // 到期自动恢复
+		"os 2026-11-21": "0.6",
+		"os 2026-11-25": "0.8",
+	}, got)
+	// (100+10)×0.8 + (200+50)×0.6 + 40×0.85
+	assert.Equal(t, "272.0000", accountOf(p, MMAccountCN).SettleTotal.Fixed(4))
 }
 
 func TestMMCustomerWithoutSettleCurrencyKeepsOriginalCurrencies(t *testing.T) {
-	fx := loadNovFixture(t)
+	fx := synthFixture()
 	in := fx.input(shuyanRules())
 	in.Customer = MMCustomer{ID: 1, Name: "数眼"} // 不指定结算币种、不配汇率
 	p, err := MMComputeBill(in)
 	require.NoError(t, err)
-	assert.True(t, p.CanIssue, "没有币种约定就不需要汇率：%+v", checkByCode(p, "fx"))
+	assert.True(t, p.CanIssue, "没有币种约定就不需要汇率：%+v", p.Checks)
 	cn, os_ := accountOf(p, MMAccountCN), accountOf(p, MMAccountOS)
 	assert.Equal(t, "CNY", cn.SettleCurrency)
 	assert.Equal(t, "USD", os_.SettleCurrency)
+	assert.Empty(t, cn.FxRate)
 	assert.Empty(t, os_.FxRate)
-	assert.Equal(t, "156006.8647", cn.SettleTotal.Fixed(4))
-	assert.Equal(t, "15756.1290", os_.SettleTotal.Fixed(4))
+	assert.Equal(t, "322.0000", cn.SettleTotal.Fixed(4)) // 360×0.8 + 40×0.85
+	assert.Equal(t, "80.0000", os_.SettleTotal.Fixed(4)) // 100×0.8
 
-	data, err := MMBuildCustomerWorkbook(buildBatchFromPreview(t, p, in.Customer))
+	b := buildBatchFromPreview(t, p, in.Customer)
+	data, err := MMBuildCustomerWorkbook(b)
 	require.NoError(t, err)
 	f, err := excelize.OpenReader(bytes.NewReader(data))
 	require.NoError(t, err)
 	assert.Equal(t, []string{"按Key汇总", "国内明细", "海外明细"}, f.GetSheetList())
-	rows, err := f.GetRows("海外明细")
-	require.NoError(t, err)
-	assert.Len(t, rows[0], 12, "没有折算就没有汇率列")
+	for _, sheet := range []string{"国内明细", "海外明细"} {
+		rows, err := f.GetRows(sheet)
+		require.NoError(t, err)
+		assert.Len(t, rows[0], 12, sheet+"：没有折算就没有汇率列")
+	}
+	assert.NotContains(t, MMBillSummaryText(b), "汇率")
 }
 
-func TestMMCustomerSettleCurrencyUSDConvertsDomesticOnly(t *testing.T) {
-	fx := loadNovFixture(t)
+func TestMMCustomerSettleCurrencyConvertsOnlyTheOtherCurrency(t *testing.T) {
+	fx := synthFixture()
 	in := fx.input(shuyanRules())
 	in.Customer = MMCustomer{ID: 1, Name: "数眼", Currency: "USD", FxRate: "0.14"}
 	p, err := MMComputeBill(in)
 	require.NoError(t, err)
 	assert.Empty(t, accountOf(p, MMAccountOS).FxRate, "海外已是 USD，不折算")
 	assert.Equal(t, "0.14", accountOf(p, MMAccountCN).FxRate)
-}
+	assert.Equal(t, "45.0800", accountOf(p, MMAccountCN).Converted.Fixed(4)) // 322 × 0.14
 
+	// 指定了结算币种但没配汇率：有需要折算的消费时必须拦下。
+	in.Customer = MMCustomer{ID: 1, Name: "数眼", Currency: "CNY"}
+	p, err = MMComputeBill(in)
+	require.NoError(t, err)
+	assert.False(t, p.CanIssue)
+	assert.False(t, checkByCode(p, "fx").Passed)
+}
 func TestMMRuleConflictDetection(t *testing.T) {
 	existing := []MMRule{rule(1, MMOwnerCustomer, 7, MMScopeModel, "m1", "0.8", "2026-11-01", "2026-11-24")}
 	// 相邻不重叠

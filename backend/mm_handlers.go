@@ -462,16 +462,18 @@ func mmRuleSave(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
 
 func mmRuleDelete(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
 	var in struct {
-		ID int64 `json:"id"`
+		ID      int64 `json:"id"`
+		Cascade bool  `json:"cascade"` // 删最后一条总折扣时，连同它名下的子规则一起删
 	}
 	if !decodeJSONBody(w, r, &in) {
 		return
 	}
-	if err := billing.DeleteMMRule(cfg, in.ID, mmActor()); err != nil {
+	n, err := billing.DeleteMMRule(cfg, in.ID, in.Cascade, mmActor())
+	if err != nil {
 		mmFail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"deleted": in.ID})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"deleted": in.ID, "count": n})
 }
 
 func mmRuleSeriesBatch(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
