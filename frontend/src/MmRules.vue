@@ -121,11 +121,11 @@ function rangeText(r) {
 const showForm = ref(false)
 const formError = ref('')
 const saving = ref(false)
-const emptyDraft = () => ({ id: 0, scope: 'model', kind: 'base', target: '', targets: [], discount: '', startDate: '', endDate: '', note: '' })
+const emptyDraft = () => ({ id: 0, scope: 'series', kind: 'base', target: '', targets: [], discount: '', startDate: '', endDate: '', note: '' })
 const draft = ref(emptyDraft())
 const targetFilter = ref('')
 
-const scopeChoices = computed(() => (isCustomer.value ? ['model', 'series', 'default'] : ['model', 'series']))
+const scopeChoices = computed(() => (isCustomer.value ? ['series', 'model', 'default'] : ['series', 'model']))
 const targetChoices = computed(() => {
   if (draft.value.scope === 'model') return models.value.map((m) => ({ value: m.modelName, label: `${m.modelName}（${m.classified ? m.seriesCode : '未分类'}）` }))
   if (draft.value.scope === 'series') return seriesList.value.map((s) => ({ value: s.code, label: s.name }))
@@ -484,8 +484,8 @@ defineExpose({ loadRules })
       <div class="mm-toolbar">
         <select v-model="scopeFilter" class="mm-select">
           <option value="">全部范围</option>
-          <option value="model">按模型</option>
           <option value="series">按系列</option>
+          <option value="model">按模型</option>
           <option value="default" v-if="isCustomer">默认</option>
         </select>
         <select v-model="stateFilter" class="mm-select">
@@ -657,7 +657,7 @@ defineExpose({ loadRules })
                   {{ draft.scope === 'model' ? '模型' : '系列' }}（可多选，已选 {{ draft.targets.length }}）<em class="mm-req">*</em>
                 </span>
                 <input v-model="targetFilter" type="text" class="mm-input" placeholder="关键字筛选" style="width: 160px" />
-                <label>
+                <label style="flex-direction: row; align-items: center; gap: 4px; white-space: nowrap">
                   <input type="checkbox" :checked="allFilteredPicked" @change="toggleAllFiltered" />
                   全选当前列表（{{ filteredTargetChoices.length }}）
                 </label>
