@@ -9,6 +9,10 @@ import KeyStages from './KeyStages.vue'
 import KeySources from './KeySources.vue'
 import KeyRecords from './KeyRecords.vue'
 import KeyCategories from './KeyCategories.vue'
+import MmImport from './MmImport.vue'
+import MmCustomers from './MmCustomers.vue'
+import MmRules from './MmRules.vue'
+import MmBills from './MmBills.vue'
 import { copyText, selectElementText } from './clipboard'
 
 // 顶层页面切换：出账（默认）、账单任务、客户信息、渠道成本倍率。
@@ -40,8 +44,19 @@ const menu = [
       { page: 'keyCategories', label: '资源类别管理' },
     ],
   },
+  {
+    key: 'minimax',
+    label: 'MiniMax 账单',
+    items: [
+      { page: 'mmImport', label: '账单信息提取' },
+      { page: 'mmCustomers', label: '客户管理' },
+      { page: 'mmOfficial', label: '模型折扣维护' },
+      { page: 'mmCustDisc', label: '客户折扣管理' },
+      { page: 'mmBills', label: '客户账单出具' },
+    ],
+  },
 ]
-const openGroups = ref({ billing: true, keys: true })
+const openGroups = ref({ billing: true, keys: true, minimax: true })
 function toggleGroup(key) {
   openGroups.value[key] = !openGroups.value[key]
 }
@@ -1158,6 +1173,30 @@ async function handleSubmit() {
     />
     <KeyCategories
       v-if="activePage === 'keyCategories'"
+      @unauthorized="authenticated = false"
+    />
+
+    <!-- MiniMax 账单：账单信息提取、客户管理、折扣维护（官方 / 客户）、客户账单出具 -->
+    <MmImport
+      v-if="activePage === 'mmImport'"
+      @unauthorized="authenticated = false"
+    />
+    <MmCustomers
+      v-if="activePage === 'mmCustomers'"
+      @unauthorized="authenticated = false"
+    />
+    <MmRules
+      v-if="activePage === 'mmOfficial'"
+      owner-type="official"
+      @unauthorized="authenticated = false"
+    />
+    <MmRules
+      v-if="activePage === 'mmCustDisc'"
+      owner-type="customer"
+      @unauthorized="authenticated = false"
+    />
+    <MmBills
+      v-if="activePage === 'mmBills'"
       @unauthorized="authenticated = false"
     />
 

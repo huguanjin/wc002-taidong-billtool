@@ -14,5 +14,8 @@ frontend/.npm-cache/
 # 手动拉取的数据库价格缓存（会频繁变化，不入库）
 data/db_price_cache.json
 
+# MiniMax 账单：导入时保存的官方账单原件（含客户消费数据，不入库）
+data/mm_uploads/
+
 # 临时/生成文件
 *.log

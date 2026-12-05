@@ -1,0 +1,545 @@
+package billing
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/xuri/excelize/v2"
+)
+
+// 这组测试需要真实 PostgreSQL（见 pg_integration_test.go 顶部说明），没配置时跳过。
+// 覆盖任务书第七节的验收用例 1~6，以及出账 / 快照 / 重出 / 差异 / 回写 / 审计。
+
+func mmImportNovember(t *testing.T, cfg PGConfig, overwrite bool) (*MMParsedFile, []*MMImportResult, error) {
+	t.Helper()
+	p := mmSampleFile(t, "11")
+	data, err := os.ReadFile(p)
+	require.NoError(t, err)
+	pf, err := ParseMMBill(data, filepath.Base(p))
+	require.NoError(t, err)
+	var out []*MMImportResult
+	for _, sh := range pf.Sheets {
+		r, err := MMImportSheet(cfg, pf, MMImportOptions{Account: sh.Account, Overwrite: overwrite, Actor: "tester"})
+		if err != nil {
+			return pf, out, err
+		}
+		out = append(out, r)
+	}
+	return pf, out, nil
+}
+
+func mmCount(t *testing.T, cfg PGConfig, q string, args ...interface{}) int {
+	t.Helper()
+	db := openPG(t, cfg)
+	var n int
+	require.NoError(t, db.QueryRow(q, args...).Scan(&n))
+	return n
+}
+
+func mmClassifyAll(t *testing.T, cfg PGConfig) {
+	t.Helper()
+	models, err := ListMMModels(cfg, true)
+	require.NoError(t, err)
+	bySeries := map[string][]string{}
+	for _, m := range models {
+		s := mmSeriesOf(m.ModelName)
+		bySeries[s] = append(bySeries[s], m.ModelName)
+	}
+	for s, ms := range bySeries {
+		if s == MMSeriesUnclassified {
+			continue
+		}
+		_, err := ClassifyMMModels(cfg, ms, s, "tester")
+		require.NoError(t, err)
+	}
+}
+
+func TestPGMMImportExtractAndIdempotency(t *testing.T) {
+	cfg := testPG(t)
+	require.NoError(t, EnsureMMSchema(cfg))
+	require.NoError(t, EnsureMMSchema(cfg), "建表幂等")
+
+	_, results, err := mmImportNovember(t, cfg, false)
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+
+	// 验收 1
+	cn, os_ := results[0], results[1]
+	assert.Equal(t, "cn", cn.Account)
+	assert.Equal(t, 1058, cn.RowCount)
+	assert.Equal(t, "221871.5708", cn.ListTotal)
+	assert.Equal(t, 14, cn.KeyCount)
+	assert.Equal(t, "CNY", cn.Currency)
+	assert.Equal(t, "2026-11-01~2026-11-30", cn.Period)
+	assert.Equal(t, 384, os_.RowCount)
+	assert.Equal(t, "23818.9939", os_.ListTotal)
+	assert.Equal(t, "USD", os_.Currency)
+
+	// Key / 模型提取
+	assert.Equal(t, 14, cn.Keys.New)
+	assert.Equal(t, 9, os_.Keys.New, "海外 Key 与国内不重叠")
+	assert.Equal(t, 23, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_key`))
+	assert.Greater(t, len(cn.NewModels), 0)
+	unclassified, err := ListMMModels(cfg, true)
+	require.NoError(t, err)
+	assert.Equal(t, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_model`), len(unclassified), "新模型默认未分类")
+
+	// Key ID 必须是完整的 19 位字符串，相邻 Key 不串号。
+	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_key WHERE key_id = $1`, keyDataeyes))
+	assert.Equal(t, 0, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_key WHERE length(key_id) <> 19`))
+
+	// 验收 6：重复导入同一文件 → 提示已导入；覆盖后行数与合计不变。
+	_, _, err = mmImportNovember(t, cfg, false)
+	require.Error(t, err)
+	var dup *MMAlreadyImportedError
+	require.ErrorAs(t, err, &dup)
+	assert.Equal(t, 1442, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_bill_line`))
+
+	_, again, err := mmImportNovember(t, cfg, true)
+	require.NoError(t, err)
+	assert.True(t, again[0].Overwritten)
+	assert.Equal(t, 1442, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_bill_line`), "覆盖后行数不变")
+	assert.Equal(t, 2, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_bill_import`))
+	assert.Equal(t, 0, again[0].Keys.New+again[0].Keys.Changed)
+	assert.Equal(t, 14, again[0].Keys.Unchanged)
+	assert.Equal(t, 2, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_audit_log WHERE action='import.overwrite' AND target LIKE 'import#%' AND actor='tester'`), "覆盖要记审计（国内、海外各一条）")
+
+	var listSum string
+	db := openPG(t, cfg)
+	require.NoError(t, db.QueryRow(`SELECT SUM(list_amount)::text FROM mm_bill_line l JOIN mm_bill_import i ON i.id=l.import_id WHERE i.account='cn'`).Scan(&listSum))
+	assert.Equal(t, "221871.5708", MustMMDec(listSum).Fixed(4))
+}
+
+func TestPGMMKeyAliasKeepsHistoryNames(t *testing.T) {
+	cfg := testPG(t)
+	require.NoError(t, EnsureMMSchema(cfg))
+
+	mk := func(period, name string, hash string) *MMParsedFile {
+		start, end := period+"-01", period+"-28"
+		return &MMParsedFile{FileName: "x.xlsx", FileHash: hash, Sheets: []MMParsedSheet{{
+			Account: "cn", Currency: "CNY", PeriodStart: start, PeriodEnd: end,
+			Rows: []MMRawLine{{SrcRow: 8, BizDate: end, KeyID: "2065349946021781603", KeyName: name, Method: "chatcompletion-v2", Model: "MiniMax-M2.7",
+				List: MustMMDec("1")}},
+			ListTotal: MustMMDec("1"), KeyCount: 1, ModelCount: 1}}}
+	}
+	r1, err := MMImportSheet(cfg, mk("2026-10", "旧名", "h1"), MMImportOptions{Account: "cn", Actor: "t"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, r1.Keys.New)
+	r2, err := MMImportSheet(cfg, mk("2026-11", "新名", "h2"), MMImportOptions{Account: "cn", Actor: "t"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, r2.Keys.Changed)
+	require.Len(t, r2.Keys.ChangedKeys, 1)
+	assert.Equal(t, "旧名", r2.Keys.ChangedKeys[0].OldName)
+
+	keys, err := ListMMKeys(cfg, MMKeyFilter{})
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	assert.Equal(t, "新名", keys[0].LatestName)
+	assert.Equal(t, "新名 / 旧名", keys[0].DisplayName, "现名 / 曾用名")
+
+	// 补导入更早的账期：不能把现名改回旧名。
+	r3, err := MMImportSheet(cfg, mk("2026-09", "更旧的名", "h3"), MMImportOptions{Account: "cn", Actor: "t"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, r3.Keys.Changed, "新增了一个曾用名")
+	keys, _ = ListMMKeys(cfg, MMKeyFilter{})
+	assert.Equal(t, "新名", keys[0].LatestName)
+	assert.ElementsMatch(t, []string{"旧名", "更旧的名"}, keys[0].Aliases)
+}
+
+func TestPGMMCustomerBindingRules(t *testing.T) {
+	cfg := testPG(t)
+	require.NoError(t, EnsureMMSchema(cfg))
+	_, _, err := mmImportNovember(t, cfg, false)
+	require.NoError(t, err)
+
+	a, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "数眼", Currency: "CNY", FxRate: "7.2"}, "tester")
+	require.NoError(t, err)
+	b, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "别家", Currency: "CNY"}, "tester")
+	require.NoError(t, err)
+	_, err = UpsertMMCustomer(cfg, MMCustomerInput{Name: "数眼"}, "tester")
+	assert.ErrorContains(t, err, "已存在")
+
+	res, err := BindMMKeys(cfg, a.ID, []string{"ID:" + keyDataeyes, keyDataeyes2, keyDataeyes11}, "tester")
+	require.NoError(t, err)
+	assert.Len(t, res.Bound, 3)
+
+	// 验收 5：同一 Key 绑定第二个客户 → 拒绝并提示现有归属。
+	res, err = BindMMKeys(cfg, b.ID, []string{keyDataeyes}, "tester")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "数眼")
+	require.Len(t, res.Conflicts, 1)
+	assert.Equal(t, a.ID, res.Conflicts[0].CustomerID)
+	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_customer_key WHERE key_id=$1`, keyDataeyes))
+
+	// 批量：部分冲突，其余照绑。
+	res, err = BindMMKeys(cfg, b.ID, ParseMMKeyList("ID:2065349946021781603, 2065357406761652624\n"+keyDataeyes), "tester")
+	require.NoError(t, err)
+	assert.Len(t, res.Bound, 2)
+	assert.Len(t, res.Conflicts, 1)
+
+	// 未知 Key
+	_, err = BindMMKeys(cfg, b.ID, []string{"9999999999999999999"}, "tester")
+	assert.ErrorContains(t, err, "不在 Key 主数据")
+
+	// 未绑定客户的 Key 清单
+	unbound, err := ListMMKeys(cfg, MMKeyFilter{Unbound: true})
+	require.NoError(t, err)
+	assert.Equal(t, 23-3-2, len(unbound))
+
+	// 解绑后历史明细不受影响
+	before := mmCount(t, cfg, `SELECT COUNT(*) FROM mm_bill_line`)
+	n, err := UnbindMMKeys(cfg, b.ID, []string{"2065349946021781603"}, "tester")
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, before, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_bill_line`))
+	assert.Equal(t, 0, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_key WHERE key_id='2065349946021781603' AND customer_id IS NOT NULL`))
+
+	// 汇率：客户有币种不同的消费时，不能把汇率清空。
+	_, err = UpsertMMCustomer(cfg, MMCustomerInput{ID: a.ID, Name: "数眼", Currency: "CNY"}, "tester")
+	assert.ErrorContains(t, err, "必须填写汇率")
+
+	// 停用客户后不能再绑
+	_, err = UpsertMMCustomer(cfg, MMCustomerInput{ID: b.ID, Name: "别家", Currency: "CNY", Status: "disabled"}, "tester")
+	require.NoError(t, err)
+	_, err = BindMMKeys(cfg, b.ID, []string{keyDataeyes}, "tester")
+	assert.ErrorContains(t, err, "已停用")
+}
+
+func TestPGMMRuleSaveConflictBatchAndCopy(t *testing.T) {
+	cfg := testPG(t)
+	require.NoError(t, EnsureMMSchema(cfg))
+	_, _, err := mmImportNovember(t, cfg, false)
+	require.NoError(t, err)
+	mmClassifyAll(t, cfg)
+	cust, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "数眼", Currency: "CNY", FxRate: "7.2"}, "tester")
+	require.NoError(t, err)
+
+	save := func(in MMRuleInput) (*MMRule, error) { return SaveMMRule(cfg, in, "tester") }
+	base := MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: cust.ID, Scope: MMScopeModel, Target: "MiniMax-M3-512k", Discount: "0.8", StartDate: "2026-11-01", EndDate: "2026-11-24"}
+	r1, err := save(base)
+	require.NoError(t, err)
+
+	// 保存即报错：区间重叠
+	dup := base
+	dup.StartDate, dup.EndDate = "2026-11-24", ""
+	_, err = save(dup)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "规则冲突")
+	assert.Contains(t, err.Error(), "MiniMax-M3-512k")
+
+	// 相邻区间可保存
+	dup.StartDate = "2026-11-25"
+	dup.Discount = "0.7"
+	_, err = save(dup)
+	require.NoError(t, err)
+
+	// 不存在的模型
+	bad := base
+	bad.Target, bad.StartDate, bad.EndDate = "no-such-model", "2026-12-01", ""
+	_, err = save(bad)
+	assert.ErrorContains(t, err, "不存在")
+
+	// 修改自己不算冲突，并记前后值
+	upd := base
+	upd.ID, upd.Discount = r1.ID, "0.75"
+	_, err = save(upd)
+	require.NoError(t, err)
+	db := openPG(t, cfg)
+	var before, after string
+	require.NoError(t, db.QueryRow(`SELECT before::text, after::text FROM mm_audit_log WHERE action='rule.update' ORDER BY id DESC LIMIT 1`).Scan(&before, &after))
+	assert.Contains(t, before, `"0.8000"`)
+	assert.Contains(t, after, `"0.7500"`)
+
+	// 按系列批量：H3 系列所有模型各一条；有冲突则整体回滚
+	h3, err := SaveMMSeriesRules(cfg, MMOwnerCustomer, cust.ID, "H3", "0.85", "2026-11-01", "", "H3 系列", "tester")
+	require.NoError(t, err)
+	assert.Equal(t, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_model WHERE series_code='H3'`), len(h3))
+	_, err = SaveMMSeriesRules(cfg, MMOwnerCustomer, cust.ID, "H3", "0.9", "2026-11-10", "", "", "tester")
+	require.Error(t, err)
+	assert.Equal(t, len(h3), mmCount(t, cfg, `SELECT COUNT(*) FROM mm_discount_rule WHERE scope='model' AND target LIKE '%H3%'`), "批量失败整体回滚")
+
+	// 复制下月：只复制有结束日期的规则（长期规则下月本来就生效），目标月份已有重叠规则的跳过并列出
+	_, err = save(MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: cust.ID, Scope: MMScopeModel, Target: "MiniMax-M2.7", Discount: "0.65", StartDate: "2026-11-11", EndDate: "2026-11-20"})
+	require.NoError(t, err)
+	cp, err := CopyMMRulesToNextMonth(cfg, MMOwnerCustomer, cust.ID, "2026-11", "tester")
+	require.NoError(t, err)
+	assert.Equal(t, 1, cp.Count, "M2.7 的 11-11~11-20 平移到 12-11~12-20")
+	assert.Len(t, cp.Skipped, 1, "M3-512k 的 11-01~11-24 与其 11-25 起的长期规则在 12 月冲突，被跳过并列出")
+	var ns, ne string
+	require.NoError(t, db.QueryRow(`SELECT start_date::text, end_date::text FROM mm_discount_rule WHERE target='MiniMax-M2.7' AND start_date >= '2026-12-01'`).Scan(&ns, &ne))
+	assert.Equal(t, "2026-12-11", ns)
+	assert.Equal(t, "2026-12-20", ne)
+	cp, err = CopyMMRulesToNextMonth(cfg, MMOwnerCustomer, cust.ID, "2026-11", "tester")
+	require.NoError(t, err)
+	assert.Equal(t, 0, cp.Count, "重复执行不会重复创建")
+	assert.Len(t, cp.Skipped, 2)
+
+	// 官方规则 → 客户复制（含比例）；客户 → 客户复制
+	_, err = SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerOfficial, Scope: MMScopeSeries, Target: "M3", Discount: "0.78", StartDate: "2026-11-01"}, "tester")
+	require.NoError(t, err)
+	other, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "新客户", Currency: "CNY"}, "tester")
+	require.NoError(t, err)
+	oc, err := CopyMMOfficialToCustomer(cfg, other.ID, "2026-11", "1.1", "tester")
+	require.NoError(t, err)
+	assert.Equal(t, 1, oc.Count)
+	assert.Equal(t, "0.8580", oc.Created[0].Discount.Fixed(4), "0.78 × 1.1 = 0.858")
+	cc, err := CopyMMCustomerRules(cfg, cust.ID, other.ID, "", "tester")
+	require.NoError(t, err)
+	assert.Greater(t, cc.Count, 0)
+
+	// 倒挂：客户 0.7（M3-512k 11-25 起）低于官方 0.78
+	views, err := ListMMRules(cfg, MMRuleFilter{OwnerType: MMOwnerCustomer, CustomerID: cust.ID, Scope: MMScopeModel, Target: "MiniMax-M3-512k", AsOf: "2026-11-30"})
+	require.NoError(t, err)
+	var inverted bool
+	for _, v := range views {
+		if v.StartDate == "2026-11-25" {
+			inverted = v.Inverted
+			assert.Equal(t, "0.7800", v.OfficialText)
+		}
+	}
+	assert.True(t, inverted, "客户折扣系数低于官方 → 倒挂")
+}
+
+// 验收 2 / 3 / 4 + 出账、快照、重出、差异、导出、回写。
+func TestPGMMBillingEndToEnd(t *testing.T) {
+	cfg := testPG(t)
+	require.NoError(t, EnsureMMSchema(cfg))
+	_, _, err := mmImportNovember(t, cfg, false)
+	require.NoError(t, err)
+	mmClassifyAll(t, cfg)
+
+	cust, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "数眼", Currency: "CNY", FxRate: "7.2"}, "tester")
+	require.NoError(t, err)
+	_, err = BindMMKeys(cfg, cust.ID, []string{keyDataeyes, keyDataeyes2, keyDataeyes11}, "tester")
+	require.NoError(t, err)
+	other, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "其他", Currency: "CNY", FxRate: "7.2"}, "tester")
+	require.NoError(t, err)
+	var rest []string
+	keys, err := ListMMKeys(cfg, MMKeyFilter{Unbound: true})
+	require.NoError(t, err)
+	for _, k := range keys {
+		rest = append(rest, k.KeyID)
+	}
+	_, err = BindMMKeys(cfg, other.ID, rest, "tester")
+	require.NoError(t, err)
+
+	// 验收 4：折扣留空 → 预览列出未配置行，出账被拦；确认后才放行。
+	_, err = SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: cust.ID, Scope: MMScopeSeries, Target: "H3", Discount: "0.85", StartDate: "2026-01-01"}, "tester")
+	require.NoError(t, err)
+	pv, err := PreviewMMBill(cfg, cust.ID, "2026-11-01", "2026-11-30", false)
+	require.NoError(t, err)
+	un := checkByCode(pv, "unmatched")
+	assert.False(t, un.Passed)
+	assert.Greater(t, un.ItemCount, 0)
+	_, err = IssueMMBill(cfg, cust.ID, "2026-11-01", "2026-11-30", false, nil, "tester")
+	var be *MMBlockedError
+	require.ErrorAs(t, err, &be)
+	assert.False(t, be.Blocked)
+	assert.Contains(t, be.NeedConfirm, "unmatched")
+	assert.Equal(t, 0, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_bill`), "没确认就不能落快照")
+
+	// 补配：默认 8 折、工具原价、11-11 当天 M2.7 6.5 折（与人工版一致）。
+	for _, in := range []MMRuleInput{
+		{Scope: MMScopeDefault, Discount: "0.8", StartDate: "2026-01-01"},
+		{Scope: MMScopeSeries, Target: "工具", Discount: "1", StartDate: "2026-01-01"},
+		{Scope: MMScopeModel, Target: "MiniMax-M2.7", Discount: "0.65", StartDate: "2026-11-11", EndDate: "2026-11-11"},
+	} {
+		in.OwnerType, in.CustomerID = MMOwnerCustomer, cust.ID
+		_, err := SaveMMRule(cfg, in, "tester")
+		require.NoError(t, err)
+	}
+	for _, in := range []MMRuleInput{
+		{Scope: MMScopeSeries, Target: "M3", Discount: "0.78", StartDate: "2026-01-01"},
+		{Scope: MMScopeSeries, Target: "H3", Discount: "0.8", StartDate: "2026-01-01"},
+	} {
+		in.OwnerType = MMOwnerOfficial
+		_, err := SaveMMRule(cfg, in, "tester")
+		require.NoError(t, err)
+	}
+
+	// 验收 2
+	pv, err = PreviewMMBill(cfg, cust.ID, "2026-11-01", "2026-11-30", false)
+	require.NoError(t, err)
+	cn, os_ := accountOf(pv, MMAccountCN), accountOf(pv, MMAccountOS)
+	assert.Equal(t, "195005.5547", cn.ListTotal.Fixed(4))
+	assert.Equal(t, "156006.8647", cn.SettleTotal.Fixed(4))
+	assert.Equal(t, "19695.1612", os_.ListTotal.Fixed(4))
+	assert.Equal(t, "15756.1290", os_.SettleTotal.Fixed(4))
+	assert.True(t, pv.CanIssue, "%+v", pv.Checks)
+	assert.Empty(t, pv.NeedConfirm)
+	for _, c := range []string{"rows", "amount", "unmatched", "unbound", "fx", "import_overlap"} {
+		assert.True(t, checkByCode(pv, c).Passed, c)
+	}
+
+	// 出账 v1
+	res, err := IssueMMBill(cfg, cust.ID, "2026-11-01", "2026-11-30", false, nil, "tester")
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Version)
+	assert.Len(t, res.BillIDs, 2)
+	assert.Equal(t, 0, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_bill_line_snap WHERE r_cust <> round(list_amount * q_cust, 6) AND abs(r_cust - list_amount*q_cust) >= 0.000001`))
+	v1, err := LoadMMBatch(cfg, res.BatchID)
+	require.NoError(t, err)
+	assert.Equal(t, "issued", v1.Info.Status)
+	assert.Equal(t, "156006.8647", accountOf(&MMBillPreview{Accounts: v1.Accounts}, MMAccountCN).SettleTotal.Fixed(4))
+	assert.Len(t, v1.Lines, len(pv.Lines))
+
+	// 出账后改折扣不影响已出账单（快照冻结）：11-25 起 M3-512k 改 7 折。
+	_, err = SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: cust.ID, Scope: MMScopeModel, Target: "MiniMax-M3-512k", Discount: "0.7", StartDate: "2026-11-25"}, "tester")
+	require.NoError(t, err)
+	again, err := LoadMMBatch(cfg, res.BatchID)
+	require.NoError(t, err)
+	assert.Equal(t, "156006.8647", accountOf(&MMBillPreview{Accounts: again.Accounts}, MMAccountCN).SettleTotal.Fixed(4), "快照不随规则变化")
+
+	// 验收 3：11-21~24 仍 8 折，11-25 起 7 折（预览按新规则实时计算）。
+	pv2, err := PreviewMMBill(cfg, cust.ID, "2026-11-01", "2026-11-30", false)
+	require.NoError(t, err)
+	var e, l int
+	for _, ln := range pv2.Lines {
+		if ln.Model != "MiniMax-M3-512k" {
+			continue
+		}
+		if ln.BizDate >= "2026-11-25" {
+			l++
+			assert.Equal(t, "0.7", ln.Q.Trim(4))
+		} else if ln.BizDate >= "2026-11-21" {
+			e++
+			assert.Equal(t, "0.8", ln.Q.Trim(4))
+		}
+	}
+	assert.Greater(t, l, 0)
+	assert.Greater(t, e, 0)
+
+	// 重出 v2：v1 作废但快照保留；差异对比可见折扣变化。
+	res2, err := IssueMMBill(cfg, cust.ID, "2026-11-01", "2026-11-30", false, nil, "tester")
+	require.NoError(t, err)
+	assert.Equal(t, 2, res2.Version)
+	assert.Equal(t, []int64{res.BatchID}, res2.Voided)
+	v1again, err := LoadMMBatch(cfg, res.BatchID)
+	require.NoError(t, err)
+	assert.Equal(t, "void", v1again.Info.Status)
+	assert.Len(t, v1again.Lines, len(v1.Lines))
+	diff, err := DiffMMBatches(cfg, res.BatchID, res2.BatchID)
+	require.NoError(t, err)
+	assert.Equal(t, 0, diff.Added+diff.Removed)
+	assert.Greater(t, diff.Changed, 0)
+	for _, r := range diff.Rows {
+		assert.Equal(t, "MiniMax-M3-512k", r.Model)
+		assert.GreaterOrEqual(t, r.BizDate, "2026-11-25")
+	}
+
+	// 导出 + 说明文本
+	v2, err := LoadMMBatch(cfg, res2.BatchID)
+	require.NoError(t, err)
+	data, err := MMBuildCustomerWorkbook(v2)
+	require.NoError(t, err)
+	xf, err := excelize.OpenReader(strings.NewReader(string(data)))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"按Key汇总", "国内明细", "海外明细"}, xf.GetSheetList())
+	rows, err := xf.GetRows("国内明细")
+	require.NoError(t, err)
+	assert.Equal(t, mmCustomerColumns, rows[0][:12])
+	assert.Equal(t, keyDataeyes, rows[1][1], "Key ID 以字符串导出")
+	assert.Equal(t, "数眼_2026-11_MiniMax消耗账单_v2.xlsx", MMCustomerExportName(v2.Info))
+	assert.Contains(t, MMBillSummaryText(v2), "v2")
+
+	// 审计：出账、作废、规则改动都有记录
+	for _, a := range []string{"bill.issue", "bill.void", "rule.create", "key.bind", "customer.create"} {
+		assert.Greater(t, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_audit_log WHERE action=$1`, a), 0, a)
+	}
+
+	// 回写官方账单：原文件不覆盖，另存为（价格维护版）。
+	orig := mmSampleFile(t, "11")
+	origHash := fileSHA(t, orig)
+	vals, err := MMComputeWriteBack(cfg, mustFileHash(t, orig))
+	require.NoError(t, err)
+	out := filepath.Join(t.TempDir(), MMWriteBackName(filepath.Base(orig)))
+	require.NoError(t, MMWriteBackOfficial(orig, out, vals))
+	assert.Equal(t, origHash, fileSHA(t, orig), "原文件不覆盖")
+	assert.Contains(t, filepath.Base(out), "（价格维护版）.xlsx")
+	wf, err := excelize.OpenFile(out)
+	require.NoError(t, err)
+	wrows, err := wf.GetRows("国内日模型明细", excelize.Options{RawCellValue: true})
+	require.NoError(t, err)
+	// 数眼的 Key 才有客户折扣（「其他」客户没配规则，必须留空而不是写 1.0）；官方折扣只对命中规则的行填写。
+	hi := mmFindHeader(wrows)
+	cols := mmMapColumns(wrows[hi])
+	cell := func(r []string, field string) string {
+		if i := cols[field]; i < len(r) {
+			return r[i]
+		}
+		return ""
+	}
+	custFilled, offFilled, checked := 0, 0, 0
+	for _, r := range wrows[hi+1:] {
+		if cell(r, "cust_amt") != "" {
+			custFilled++
+			if cell(r, "key_id") == "ID:"+keyDataeyes && checked < 20 {
+				checked++
+				j, q, amt := MustMMDec(cell(r, "list")), MustMMDec(cell(r, "cust_rate")), MustMMDec(cell(r, "cust_amt"))
+				assert.True(t, amt.Sub(j.Mul(q)).Abs().Cmp(MustMMDec("0.000001")) < 0, "回写的客户结算 = 结算原价 × 客户折扣")
+			}
+		}
+		if cell(r, "off_amt") != "" {
+			offFilled++
+		}
+	}
+	assert.Equal(t, 145, custFilled, "Dataeyes 121 行 + dataeyes-2 24 行")
+	assert.Greater(t, offFilled, 0)
+	assert.Less(t, offFilled, 1058, "官方折扣没命中的行留空")
+	assert.Greater(t, checked, 0)
+}
+
+func fileSHA(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	require.NoError(t, err)
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func mustFileHash(t *testing.T, p string) string { return fileSHA(t, p) }
+
+func TestPGMMDeleteImportRecomputesKeyPeriodsAndAudits(t *testing.T) {
+	cfg := testPG(t)
+	require.NoError(t, EnsureMMSchema(cfg))
+	_, results, err := mmImportNovember(t, cfg, false)
+	require.NoError(t, err)
+	require.NoError(t, DeleteMMImport(cfg, results[0].ImportID, "tester"))
+	assert.Equal(t, 384, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_bill_line`))
+	assert.Equal(t, 14, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_key WHERE last_period IS NULL`), "国内 Key 没有明细了")
+	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_audit_log WHERE action='import.delete'`))
+	assert.Error(t, DeleteMMImport(cfg, results[0].ImportID, "tester"))
+}
+
+func TestPGMMOverlappingImportsBlockBilling(t *testing.T) {
+	cfg := testPG(t)
+	require.NoError(t, EnsureMMSchema(cfg))
+	_, _, err := mmImportNovember(t, cfg, false)
+	require.NoError(t, err)
+	// 同账户同账期、但文件不同（hash 不同）的第二份导入：账期重叠，出账必须阻断。
+	pf := &MMParsedFile{FileName: "corrected.xlsx", FileHash: "other-hash", Sheets: []MMParsedSheet{{
+		Account: "cn", Currency: "CNY", PeriodStart: "2026-11-01", PeriodEnd: "2026-11-30",
+		Rows:      []MMRawLine{{SrcRow: 8, BizDate: "2026-11-02", KeyID: keyDataeyes, KeyName: "Dataeyes", Method: "m", Model: "MiniMax-M3-512k", List: MustMMDec("1")}},
+		ListTotal: MustMMDec("1"), KeyCount: 1, ModelCount: 1}}}
+	chk, err := MMCheckImport(cfg, "other-hash", "cn", "2026-11-01", "2026-11-30")
+	require.NoError(t, err)
+	assert.Nil(t, chk.Existing)
+	assert.Len(t, chk.Overlaps, 1, "导入前就能提示重叠")
+	_, err = MMImportSheet(cfg, pf, MMImportOptions{Account: "cn", Actor: "t"})
+	require.NoError(t, err)
+
+	cust, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "数眼", Currency: "CNY", FxRate: "7.2"}, "t")
+	require.NoError(t, err)
+	_, err = BindMMKeys(cfg, cust.ID, []string{keyDataeyes}, "t")
+	require.NoError(t, err)
+	pv, err := PreviewMMBill(cfg, cust.ID, "2026-11-01", "2026-11-30", false)
+	require.NoError(t, err)
+	assert.False(t, checkByCode(pv, "import_overlap").Passed)
+	assert.False(t, pv.CanIssue)
+}

@@ -32,6 +32,7 @@ type jobRecord struct {
 	mergedPath    string
 	exportedPath  string
 	costPath      string
+	mmPath        string // MiniMax 账单的导出 / 回写文件
 	createdAt     time.Time
 }
 
@@ -92,6 +93,9 @@ func main() {
 		if err := billing.EnsureSettingsSchema(*pgConfig); err != nil {
 			log.Printf("警告: 初始化默认出账参数表失败，账单任务功能可能不可用: %v", err)
 		}
+		if err := billing.EnsureMMSchema(*pgConfig); err != nil {
+			log.Printf("警告: 初始化 MiniMax 账单表失败，MiniMax 账单功能可能不可用: %v", err)
+		}
 	}
 
 	go cleanupOldJobs()
@@ -136,6 +140,7 @@ func main() {
 	mux.HandleFunc("/api/delete-bill-task", withCORS(requireAuth(handleDeleteBillTask)))
 	mux.HandleFunc("/api/bill-task-settings", withCORS(requireAuth(handleBillTaskSettings)))
 	mux.HandleFunc("/api/download/", withCORS(requireAuth(handleDownload)))
+	registerMMRoutes(mux)
 	mux.HandleFunc("/api/browse", withCORS(requireAuth(handleBrowse)))
 	mux.HandleFunc("/api/health", withCORS(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok"))
@@ -2144,6 +2149,8 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 		path = rec.exportedPath
 	case "cost":
 		path = rec.costPath
+	case "mm":
+		path = rec.mmPath
 	}
 	if path == "" {
 		http.NotFound(w, r)

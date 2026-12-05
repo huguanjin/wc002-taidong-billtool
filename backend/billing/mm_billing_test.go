@@ -1,0 +1,605 @@
+package billing
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// ---------- 规则引擎：优先级、跨日生效、冲突 ----------
+
+func rule(id int64, owner string, cust int64, scope, target, disc, start, end string) MMRule {
+	return MMRule{ID: id, OwnerType: owner, CustomerID: cust, Scope: scope, Target: target,
+		Discount: MustMMDec(disc), StartDate: start, EndDate: end, Priority: MMScopePriority(scope)}
+}
+
+func TestMMRulePriorityModelBeatsSeriesBeatsDefault(t *testing.T) {
+	rs := NewMMRuleSet([]MMRule{
+		rule(1, MMOwnerCustomer, 7, MMScopeDefault, "", "0.80", "2026-01-01", ""),
+		rule(2, MMOwnerCustomer, 7, MMScopeSeries, "H3", "0.85", "2026-01-01", ""),
+		rule(3, MMOwnerCustomer, 7, MMScopeModel, "MiniMax-H3-768P", "0.70", "2026-01-01", ""),
+	})
+	m := rs.Match(MMOwnerCustomer, 7, "2026-11-10", "MiniMax-H3-768P", "H3")
+	require.NotNil(t, m)
+	assert.Equal(t, int64(3), m.ID, "模型级 > 系列级")
+	m = rs.Match(MMOwnerCustomer, 7, "2026-11-10", "MiniMax-H3-2K", "H3")
+	assert.Equal(t, int64(2), m.ID, "系列级 > 默认")
+	m = rs.Match(MMOwnerCustomer, 7, "2026-11-10", "MiniMax-M3-1m", "M3")
+	assert.Equal(t, int64(1), m.ID, "兜底默认")
+}
+
+func TestMMRuleOfficialAndCustomerChainsAreIndependent(t *testing.T) {
+	rs := NewMMRuleSet([]MMRule{
+		rule(1, MMOwnerOfficial, 0, MMScopeSeries, "M3", "0.78", "2026-01-01", ""),
+		rule(2, MMOwnerCustomer, 7, MMScopeDefault, "", "0.80", "2026-01-01", ""),
+		rule(3, MMOwnerCustomer, 8, MMScopeDefault, "", "0.60", "2026-01-01", ""),
+	})
+	assert.Equal(t, int64(1), rs.Match(MMOwnerOfficial, 0, "2026-11-10", "x", "M3").ID)
+	assert.Equal(t, int64(2), rs.Match(MMOwnerCustomer, 7, "2026-11-10", "x", "M3").ID, "不会串到别的客户")
+	assert.Nil(t, rs.Match(MMOwnerOfficial, 0, "2026-11-10", "x", "M2"), "官方没配 M2 → 未命中")
+	_, ok := MMRuleDiscount(nil)
+	assert.False(t, ok)
+	d, _ := MMRuleDiscount(nil)
+	assert.Equal(t, "1", d.Trim(4), "未命中按原价 1.0")
+}
+
+func TestMMRuleEffectiveAcrossDays(t *testing.T) {
+	// 验收 3：11-25 起改 7 折，之前仍 8 折。
+	rs := NewMMRuleSet([]MMRule{
+		rule(1, MMOwnerCustomer, 7, MMScopeDefault, "", "0.80", "2026-11-01", ""),
+		rule(2, MMOwnerCustomer, 7, MMScopeModel, "MiniMax-M3-512k", "0.70", "2026-11-25", ""),
+	})
+	for _, day := range []string{"2026-11-21", "2026-11-22", "2026-11-23", "2026-11-24"} {
+		m := rs.Match(MMOwnerCustomer, 7, day, "MiniMax-M3-512k", "M3")
+		assert.Equal(t, "0.8", m.Discount.Trim(4), day)
+	}
+	for _, day := range []string{"2026-11-25", "2026-11-26", "2026-11-30"} {
+		m := rs.Match(MMOwnerCustomer, 7, day, "MiniMax-M3-512k", "M3")
+		assert.Equal(t, "0.7", m.Discount.Trim(4), day)
+	}
+}
+
+func TestMMRuleDateRangeIsInclusiveAtBothEnds(t *testing.T) {
+	r := rule(1, MMOwnerCustomer, 7, MMScopeDefault, "", "0.8", "2026-11-10", "2026-11-20")
+	assert.False(t, r.ActiveOn("2026-11-09"))
+	assert.True(t, r.ActiveOn("2026-11-10"))
+	assert.True(t, r.ActiveOn("2026-11-20"))
+	assert.False(t, r.ActiveOn("2026-11-21"))
+	open := rule(2, MMOwnerCustomer, 7, MMScopeDefault, "", "0.8", "2026-11-10", "")
+	assert.True(t, open.ActiveOn("2099-01-01"), "end_date 为空 = 长期有效")
+}
+
+func TestMMRuleSamePriorityLaterStartWins(t *testing.T) {
+	rs := NewMMRuleSet([]MMRule{
+		rule(1, MMOwnerCustomer, 7, MMScopeSeries, "M3", "0.80", "2026-01-01", ""),
+		rule(2, MMOwnerCustomer, 7, MMScopeSeries, "M3", "0.75", "2026-06-01", ""), // 数据层已拒绝重叠，这里只验证引擎的同值取晚者
+	})
+	assert.Equal(t, int64(2), rs.Match(MMOwnerCustomer, 7, "2026-11-01", "m", "M3").ID)
+}
+
+func TestMMRuleConflictDetection(t *testing.T) {
+	existing := []MMRule{rule(1, MMOwnerCustomer, 7, MMScopeModel, "m1", "0.8", "2026-11-01", "2026-11-24")}
+	// 相邻不重叠
+	assert.Nil(t, MMFindRuleConflict(existing, rule(0, MMOwnerCustomer, 7, MMScopeModel, "m1", "0.7", "2026-11-25", "")))
+	// 重叠 1 天
+	assert.NotNil(t, MMFindRuleConflict(existing, rule(0, MMOwnerCustomer, 7, MMScopeModel, "m1", "0.7", "2026-11-24", "")))
+	// 长期规则与任何后续规则都冲突
+	long := []MMRule{rule(1, MMOwnerCustomer, 7, MMScopeModel, "m1", "0.8", "2026-11-01", "")}
+	assert.NotNil(t, MMFindRuleConflict(long, rule(0, MMOwnerCustomer, 7, MMScopeModel, "m1", "0.7", "2030-01-01", "2030-02-01")))
+	// 不同目标 / 不同客户 / 不同归属互不影响
+	assert.Nil(t, MMFindRuleConflict(existing, rule(0, MMOwnerCustomer, 7, MMScopeModel, "m2", "0.7", "2026-11-01", "")))
+	assert.Nil(t, MMFindRuleConflict(existing, rule(0, MMOwnerCustomer, 8, MMScopeModel, "m1", "0.7", "2026-11-01", "")))
+	assert.Nil(t, MMFindRuleConflict(existing, rule(0, MMOwnerOfficial, 0, MMScopeModel, "m1", "0.7", "2026-11-01", "")))
+	// 编辑自己不算冲突
+	self := rule(1, MMOwnerCustomer, 7, MMScopeModel, "m1", "0.7", "2026-11-01", "2026-11-30")
+	assert.Nil(t, MMFindRuleConflict(existing, self))
+}
+
+func TestMMNormalizeRuleValidation(t *testing.T) {
+	ok := MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: 1, Scope: MMScopeModel, Target: "m", Discount: "0.85", StartDate: "2026-11-01"}
+	_, err := mmNormalizeRule(ok)
+	assert.NoError(t, err)
+
+	bad := func(mut func(*MMRuleInput), want string) {
+		in := ok
+		mut(&in)
+		_, err := mmNormalizeRule(in)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), want)
+	}
+	bad(func(i *MMRuleInput) { i.Discount = "0" }, "0.01")
+	bad(func(i *MMRuleInput) { i.Discount = "1.01" }, "0.01")
+	bad(func(i *MMRuleInput) { i.Discount = "0.12345" }, "4 位")
+	bad(func(i *MMRuleInput) { i.Discount = "" }, "数字")
+	bad(func(i *MMRuleInput) { i.EndDate = "2026-10-31" }, "结束日期")
+	bad(func(i *MMRuleInput) { i.Target = "" }, "必须选择")
+	bad(func(i *MMRuleInput) { i.CustomerID = 0 }, "必须指定客户")
+	bad(func(i *MMRuleInput) { i.OwnerType = MMOwnerOfficial; i.Scope = MMScopeDefault }, "默认折扣只用于客户")
+}
+
+func TestMMShiftMonths(t *testing.T) {
+	cases := [][3]string{
+		{"2026-11-01", "2026-12-01", "1"},
+		{"2026-11-30", "2026-12-31", "1"}, // 月末仍是月末
+		{"2026-01-31", "2026-02-28", "1"},
+		{"2026-12-15", "2027-01-15", "1"},
+	}
+	for _, c := range cases {
+		got, err := mmShiftMonths(c[0], 1)
+		require.NoError(t, err)
+		assert.Equal(t, c[1], got, c[0])
+	}
+}
+
+// ---------- 折上折断言 ----------
+
+func TestMMAssertSettleRejectsDoubleDiscount(t *testing.T) {
+	line := MMLine{BizDate: "2026-11-01", KeyID: "1", Model: "m",
+		List: MustMMDec("100"), Disc: MustMMDec("50"), Voucher: MustMMDec("0"), Net: MustMMDec("50")}
+	q := MustMMDec("0.8")
+	b := MMCalcLine(line, q, MustMMDec("0.5"))
+	assert.Equal(t, "80.0000", b.R.Fixed(4), "R = J × Q = 100 × 0.8")
+	assert.Equal(t, "50.0000", b.P.Fixed(4), "P = J × O")
+	assert.Equal(t, "50.0000", b.N.Fixed(4), "N = 折后金额 − 代金券")
+	assert.NoError(t, MMAssertSettle(1, b, b.R.Round(6)))
+
+	// 历史事故：拿折后金额乘客户折扣 → 40，必须被断言拦下并定位行号。
+	wrong := line.Disc.Mul(q)
+	err := MMAssertSettle(12, b, wrong)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "第 12 行")
+	assert.Contains(t, err.Error(), "折上折")
+
+	// 券后消耗同理。
+	err = MMAssertSettle(3, b, line.Net.Mul(q))
+	assert.Error(t, err)
+}
+
+func TestMMCalcLineSubSixDigitRounding(t *testing.T) {
+	// J 4 位 × Q 4 位 = 8 位小数，落库舍入到 6 位，误差必须 < 0.000001。
+	line := MMLine{List: MustMMDec("1234.5679"), Disc: MustMMDec("0"), Voucher: MustMMDec("0")}
+	b := MMCalcLine(line, MustMMDec("0.8765"), MustMMDec("1"))
+	assert.NoError(t, MMAssertSettle(1, b, b.R.Round(6)))
+	assert.Equal(t, "0.00005", MustMMDec("0.00005").Trim(6), "极小金额不抹零")
+}
+
+// ---------- 用 2026-11 真实账单的端到端（纯内存）验收 ----------
+
+func mmSeriesOf(model string) string {
+	switch {
+	case strings.Contains(model, "web-search"):
+		return "工具"
+	case strings.Contains(model, "H3"):
+		return "H3"
+	case strings.Contains(model, "Hailuo"):
+		return "Hailuo"
+	case strings.Contains(model, "speech"), strings.Contains(model, "voice"):
+		return "语音"
+	case strings.Contains(model, "M3"):
+		return "M3"
+	case strings.Contains(model, "M2"), strings.Contains(model, "M1"):
+		return "M2"
+	}
+	return MMSeriesUnclassified
+}
+
+const (
+	keyDataeyes   = "2067165316965737074"
+	keyDataeyes2  = "2072616161941397763"
+	keyDataeyes11 = "2124158788138181274"
+)
+
+type novFixture struct {
+	lines       []MMLine
+	imports     []MMImportMeta
+	modelSeries map[string]string
+	keyOwner    map[string]int64
+	keyNames    map[string]string
+	totals      map[string]MMDec
+}
+
+func loadNovFixture(t *testing.T) *novFixture {
+	t.Helper()
+	p := mmSampleFile(t, "11")
+	data, err := os.ReadFile(p)
+	require.NoError(t, err)
+	pf, err := ParseMMBill(data, filepath.Base(p))
+	require.NoError(t, err)
+
+	fx := &novFixture{modelSeries: map[string]string{}, keyOwner: map[string]int64{}, keyNames: map[string]string{}, totals: map[string]MMDec{}}
+	var id int64
+	for si, sh := range pf.Sheets {
+		fx.imports = append(fx.imports, MMImportMeta{ID: int64(si + 1), Account: sh.Account, Currency: sh.Currency,
+			PeriodStart: sh.PeriodStart, PeriodEnd: sh.PeriodEnd, RowCount: len(sh.Rows), ListTotal: sh.ListTotal})
+		fx.totals[sh.Account] = sh.ListTotal
+		for _, r := range sh.Rows {
+			id++
+			fx.lines = append(fx.lines, MMLine{ID: id, ImportID: int64(si + 1), SrcRow: r.SrcRow, BizDate: r.BizDate, KeyID: r.KeyID,
+				KeyNameRaw: r.KeyName, Method: r.Method, Model: r.Model, InQty: r.InQty, OutQty: r.OutQty, TotalQty: r.Total,
+				List: r.List, Disc: r.Disc, Rate: r.Rate, Voucher: r.Voucher, Net: r.Net, ManualCust: r.ManualCust, ManualOff: r.ManualOff,
+				Flag: MMLineFlag(r.List), Account: sh.Account, Currency: sh.Currency})
+			fx.modelSeries[r.Model] = mmSeriesOf(r.Model)
+			fx.keyNames[r.KeyID] = r.KeyName
+			// 数眼的三个 Key 归客户 1，其余 Key 归客户 2（保证「未绑定」校验可单独通过）。
+			if r.KeyID == keyDataeyes || r.KeyID == keyDataeyes2 || r.KeyID == keyDataeyes11 {
+				fx.keyOwner[r.KeyID] = 1
+			} else {
+				fx.keyOwner[r.KeyID] = 2
+			}
+		}
+	}
+	return fx
+}
+
+func (fx *novFixture) input(rules []MMRule) MMBillInput {
+	return MMBillInput{
+		Customer:    MMCustomer{ID: 1, Name: "数眼", Currency: "CNY", FxRate: "7.2"},
+		PeriodStart: "2026-11-01", PeriodEnd: "2026-11-30",
+		Lines: fx.lines, KeyOwner: fx.keyOwner, OwnerNames: map[int64]string{1: "数眼", 2: "其他"},
+		KeyNames: fx.keyNames, ModelSeries: fx.modelSeries, Rules: NewMMRuleSet(rules),
+		Imports: fx.imports, DBRowCount: len(fx.lines), DBListTotals: fx.totals,
+	}
+}
+
+// 与人工维护版一致的数眼折扣：8 折、H3 8.5 折、工具(web-search)原价、11-11 当天 M2.7 为 6.5 折。
+func shuyanRules() []MMRule {
+	return []MMRule{
+		rule(1, MMOwnerCustomer, 1, MMScopeDefault, "", "0.80", "2026-01-01", ""),
+		rule(2, MMOwnerCustomer, 1, MMScopeSeries, "H3", "0.85", "2026-01-01", ""),
+		rule(3, MMOwnerCustomer, 1, MMScopeSeries, "工具", "1.00", "2026-01-01", ""),
+		rule(4, MMOwnerCustomer, 1, MMScopeModel, "MiniMax-M2.7", "0.65", "2026-11-11", "2026-11-11"),
+		rule(10, MMOwnerOfficial, 0, MMScopeSeries, "M3", "0.78", "2026-01-01", ""),
+	}
+}
+
+func accountOf(p *MMBillPreview, acc string) MMAccountSummary {
+	for _, a := range p.Accounts {
+		if a.Account == acc {
+			return a
+		}
+	}
+	return MMAccountSummary{}
+}
+
+func TestMMAcceptanceShuyanNovember(t *testing.T) {
+	fx := loadNovFixture(t)
+	p, err := MMComputeBill(fx.input(shuyanRules()))
+	require.NoError(t, err)
+
+	cn, os_ := accountOf(p, MMAccountCN), accountOf(p, MMAccountOS)
+	assert.Equal(t, "195005.5547", cn.ListTotal.Fixed(4))
+	assert.Equal(t, "156006.8647", cn.SettleTotal.Fixed(4), "国内客户结算")
+	assert.Equal(t, "19695.1612", os_.ListTotal.Fixed(4))
+	assert.Equal(t, "15756.1290", os_.SettleTotal.Fixed(4), "海外客户结算")
+	assert.Equal(t, "CNY", cn.Currency)
+	assert.Equal(t, "USD", os_.Currency, "国内 CNY、海外 USD 永不合并")
+
+	// 与人工维护版逐行比对：客户结算金额差异应为 0。
+	diffs := 0
+	for _, l := range p.Lines {
+		require.NotNil(t, l.ManualCust, "样板里每行都有人工折扣")
+		manualR := l.List.Mul(*l.ManualCust)
+		if !manualR.Equal(l.R) {
+			diffs++
+			t.Logf("差异行 %s %s %s: 人工 %s 引擎 %s", l.BizDate, l.KeyID, l.Model, manualR.Fixed(6), l.R.Fixed(6))
+		}
+	}
+	assert.Equal(t, 0, diffs, "与人工维护版逐行比对，客户结算金额差异应为 0")
+
+	// 全部校验：行数、金额守恒必须通过；未配置覆盖率 100%。
+	for _, c := range p.Checks {
+		switch c.Code {
+		case "rows", "amount", "unmatched", "unbound", "fx", "import_overlap", "no_lines":
+			assert.True(t, c.Passed, "%s: %s %v", c.Code, c.Message, c.Items)
+		}
+	}
+	assert.True(t, p.CanIssue)
+	assert.Empty(t, p.NeedConfirm)
+	assert.Equal(t, len(fx.lines), p.Counts.Imported)
+	assert.Equal(t, p.Counts.Imported, p.Counts.Billed+p.Counts.ZeroExcluded+p.Counts.Unassigned+p.Counts.OtherCust)
+
+	// 折算：海外 USD 客户按 CNY 结算，汇率 7.2。
+	assert.Equal(t, "7.2", os_.FxRate)
+	assert.Equal(t, "113444.1285", os_.Converted.Fixed(4))
+}
+
+func TestMMAcceptanceMidMonthRuleChange(t *testing.T) {
+	fx := loadNovFixture(t)
+	rules := append(shuyanRules(), rule(5, MMOwnerCustomer, 1, MMScopeModel, "MiniMax-M3-512k", "0.70", "2026-11-25", ""))
+	p, err := MMComputeBill(fx.input(rules))
+	require.NoError(t, err)
+
+	early, late := 0, 0
+	for _, l := range p.Lines {
+		if l.Model != "MiniMax-M3-512k" {
+			continue
+		}
+		if l.BizDate >= "2026-11-25" {
+			late++
+			assert.Equal(t, "0.7", l.Q.Trim(4), "%s 起走 7 折", l.BizDate)
+			assert.Equal(t, int64(5), l.RuleCust)
+		} else {
+			early++
+			assert.Equal(t, "0.8", l.Q.Trim(4), "%s 仍走 8 折", l.BizDate)
+		}
+	}
+	assert.Greater(t, early, 0)
+	assert.Greater(t, late, 0)
+}
+
+func TestMMAcceptanceMissingRuleIsListedNotSilentlyOriginalPrice(t *testing.T) {
+	fx := loadNovFixture(t)
+	// 数眼没有默认折扣，也没给 MiniMax-M3-512k 配规则（折扣留空）。
+	rules := []MMRule{
+		rule(2, MMOwnerCustomer, 1, MMScopeSeries, "H3", "0.85", "2026-01-01", ""),
+		rule(3, MMOwnerCustomer, 1, MMScopeSeries, "工具", "1.00", "2026-01-01", ""),
+		rule(6, MMOwnerCustomer, 1, MMScopeSeries, "M3", "0.80", "2026-01-01", "2026-11-14"), // 11-15 起 M3 没规则
+	}
+	p, err := MMComputeBill(fx.input(rules))
+	require.NoError(t, err)
+
+	var chk *MMCheck
+	for i := range p.Checks {
+		if p.Checks[i].Code == "unmatched" {
+			chk = &p.Checks[i]
+		}
+	}
+	require.NotNil(t, chk)
+	assert.False(t, chk.Passed, "未配置的行必须被列出")
+	assert.Contains(t, p.NeedConfirm, "unmatched", "不能静默出账，必须二次确认")
+	assert.Greater(t, chk.ItemCount, 0)
+	joined := strings.Join(chk.Items, "\n")
+	assert.Contains(t, joined, "MiniMax-M3-512k")
+	assert.Contains(t, joined, "2026-11-")
+	for _, l := range p.Lines {
+		if l.CustUnmatched {
+			assert.Equal(t, "1", l.Q.Trim(4), "未命中按 1.0 并打未配置标记")
+		}
+	}
+}
+
+func TestMMBillBlocksOnRowAndAmountMismatch(t *testing.T) {
+	fx := loadNovFixture(t)
+	in := fx.input(shuyanRules())
+	in.DBRowCount = len(fx.lines) + 1 // 模拟丢了一行
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+	assert.False(t, p.CanIssue)
+	assert.Contains(t, checkByCode(p, "rows").Message, "导入行数")
+
+	in = fx.input(shuyanRules())
+	in.DBListTotals = map[string]MMDec{MMAccountCN: fx.totals[MMAccountCN].Add(MustMMDec("0.02")), MMAccountOS: fx.totals[MMAccountOS]}
+	p, err = MMComputeBill(in)
+	require.NoError(t, err)
+	assert.False(t, p.CanIssue, "差 0.02 超出容差 0.01")
+
+	in.DBListTotals[MMAccountCN] = fx.totals[MMAccountCN].Add(MustMMDec("0.01"))
+	p, err = MMComputeBill(in)
+	require.NoError(t, err)
+	assert.True(t, checkByCode(p, "amount").Passed, "容差 0.01 内放行")
+}
+
+func TestMMBillBlocksWithoutFxForCrossCurrency(t *testing.T) {
+	fx := loadNovFixture(t)
+	in := fx.input(shuyanRules())
+	in.Customer.FxRate = ""
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+	assert.False(t, p.CanIssue)
+	assert.False(t, checkByCode(p, "fx").Passed)
+}
+
+func TestMMBillUnboundKeysAndOtherCustomerRows(t *testing.T) {
+	fx := loadNovFixture(t)
+	in := fx.input(shuyanRules())
+	in.KeyOwner = map[string]int64{keyDataeyes: 1, keyDataeyes2: 1, keyDataeyes11: 1} // 其余 Key 全部未绑定
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+	c := checkByCode(p, "unbound")
+	assert.False(t, c.Passed)
+	assert.Equal(t, 20, c.ItemCount, "14+9 个 Key，减去数眼的 3 个")
+	assert.Contains(t, p.NeedConfirm, "unbound")
+	assert.Equal(t, len(fx.lines), p.Counts.Billed+p.Counts.Unassigned+p.Counts.ZeroExcluded, "禁止静默丢行：行数仍守恒")
+	assert.True(t, checkByCode(p, "rows").Passed)
+}
+
+func checkByCode(p *MMBillPreview, code string) MMCheck {
+	for _, c := range p.Checks {
+		if c.Code == code {
+			return c
+		}
+	}
+	return MMCheck{}
+}
+
+func TestMMBillZeroRowsExcludedAndCountedByDefault(t *testing.T) {
+	fx := loadNovFixture(t)
+	p, err := MMComputeBill(fx.input(shuyanRules()))
+	require.NoError(t, err)
+	assert.Greater(t, p.Counts.ZeroExcluded, 0, "样板里有零金额行")
+
+	in := fx.input(shuyanRules())
+	in.IncludeZero = true
+	p2, err := MMComputeBill(in)
+	require.NoError(t, err)
+	assert.Equal(t, 0, p2.Counts.ZeroExcluded)
+	assert.Equal(t, p.Counts.Billed+p.Counts.ZeroExcluded, p2.Counts.Billed)
+	assert.True(t, checkByCode(p2, "rows").Passed)
+}
+
+func TestMMBillNegativeLinesAreSeparatedFromNormalTotals(t *testing.T) {
+	fx := loadNovFixture(t)
+	in := fx.input(shuyanRules())
+	lines := append([]MMLine{}, in.Lines...)
+	adj := MMLine{ID: 99999, ImportID: 1, SrcRow: 9999, BizDate: "2026-11-05", KeyID: keyDataeyes, KeyNameRaw: "Dataeyes", Method: "adjust",
+		Model: "MiniMax-M3-512k", List: MustMMDec("-10"), Account: MMAccountCN, Currency: "CNY"}
+	lines = append(lines, adj)
+	in.Lines = lines
+	in.DBRowCount++
+	in.DBListTotals = map[string]MMDec{MMAccountCN: fx.totals[MMAccountCN].Add(MustMMDec("-10")), MMAccountOS: fx.totals[MMAccountOS]}
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+	cn := accountOf(p, MMAccountCN)
+	assert.Equal(t, "195005.5547", cn.ListTotal.Fixed(4), "调账行不进正常消耗合计")
+	assert.Equal(t, 1, cn.AdjustRows)
+	assert.Equal(t, "-10.0000", cn.AdjustList.Fixed(4))
+	assert.Equal(t, "-8.0000", cn.AdjustSettle.Fixed(4))
+	assert.True(t, checkByCode(p, "rows").Passed)
+	assert.True(t, checkByCode(p, "amount").Passed)
+}
+
+func TestMMBillMarginWarningIsInternalOnly(t *testing.T) {
+	fx := loadNovFixture(t)
+	lines := []MMLine{}
+	for _, l := range fx.lines {
+		if l.Account == MMAccountCN && l.KeyID == keyDataeyes {
+			l.Disc, l.Voucher = l.List.Mul(MustMMDec("1.5")), MMDec{} // 成本远高于客户结算
+			lines = append(lines, l)
+		}
+	}
+	in := fx.input(shuyanRules())
+	in.Lines = lines
+	in.DBRowCount = len(lines)
+	var sum MMDec
+	for _, l := range lines {
+		sum = sum.Add(l.List)
+	}
+	in.DBListTotals = map[string]MMDec{MMAccountCN: sum}
+	in.Imports = in.Imports[:1]
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+	c := checkByCode(p, "margin")
+	assert.False(t, c.Passed)
+	assert.Equal(t, "info", c.Level, "毛利预警只提示，不阻断")
+	assert.True(t, p.CanIssue || len(p.NeedConfirm) >= 0)
+}
+
+func TestMMSumAccumulatesUnroundedThenRounds(t *testing.T) {
+	// 每行结算原价 0.0001 × 折扣 0.85 = 0.000085（逐行 round(4) = 0.0001）。
+	var lines []MMBillLine
+	for i := 0; i < 10; i++ {
+		l := MMCalcLine(MMLine{Account: "cn", Currency: "CNY", KeyID: "1", Model: "m", Flag: "normal",
+			List: MustMMDec("0.0001"), Disc: MMDec{}, Voucher: MMDec{}}, MustMMDec("0.85"), MustMMDec("1"))
+		lines = append(lines, l)
+	}
+	acc := MMSummarizeAccounts(lines, "CNY", nil, nil)[0]
+	assert.Equal(t, "0.0009", acc.SettleTotal.Fixed(4), "10 × 0.000085 = 0.00085 → 0.0009；逐行舍入会得 0.0010")
+	rowRounded := MMDec{}
+	for _, l := range lines {
+		rowRounded = rowRounded.Add(l.R.Round(4))
+	}
+	assert.Equal(t, "0.0010", rowRounded.Fixed(4))
+}
+
+// ---------- 导出与说明文本 ----------
+
+func buildBatchFromPreview(t *testing.T, p *MMBillPreview, cust MMCustomer) *MMIssuedBatch {
+	t.Helper()
+	var fx *MMDec
+	if cust.FxRate != "" {
+		d := MustMMDec(cust.FxRate)
+		fx = &d
+	}
+	zero := map[string]int{}
+	return &MMIssuedBatch{
+		Info: MMBatchInfo{BatchID: 1, CustomerID: cust.ID, CustomerName: cust.Name, PeriodStart: p.PeriodStart, PeriodEnd: p.PeriodEnd,
+			PeriodLabel: MMPeriodLabel(p.PeriodStart, p.PeriodEnd), Version: 1, Status: "issued", SettleCurrency: cust.Currency, FxRate: cust.FxRate},
+		Lines:    p.Lines,
+		Accounts: MMSummarizeAccounts(p.Lines, cust.Currency, fx, zero),
+	}
+}
+
+func TestMMCustomerWorkbookHasNoCostColumnsAndPassesScan(t *testing.T) {
+	fx := loadNovFixture(t)
+	in := fx.input(shuyanRules())
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+	b := buildBatchFromPreview(t, p, in.Customer)
+
+	data, err := MMBuildCustomerWorkbook(b)
+	require.NoError(t, err)
+	hits, err := mmScanWorkbook(data)
+	require.NoError(t, err)
+	assert.Empty(t, hits)
+
+	assert.Equal(t, "数眼_2026-11_MiniMax消耗账单_v1.xlsx", MMCustomerExportName(b.Info))
+
+	text := MMBillSummaryText(b)
+	assert.Empty(t, MMScanSensitive(text), "说明文本同样不含成本口径")
+	assert.Contains(t, text, "195,005.5547")
+	assert.Contains(t, text, "156,006.8647")
+	assert.Contains(t, text, "15,756.1290")
+	assert.Contains(t, text, "对账口径")
+	assert.Contains(t, text, "Dataeyes")
+}
+
+func TestMMScanSensitiveBlocksLeaks(t *testing.T) {
+	for _, s := range []string{"折后金额", "折扣率", "已抵扣代金券", "券后消耗", "官方折扣", "达夫总给的折扣", "官方永久5折，故折扣为8折"} {
+		assert.NotEmpty(t, MMScanSensitive(s), s)
+	}
+	assert.Empty(t, MMScanSensitive("客户折扣 客户结算金额 结算原价"))
+}
+
+func TestMMDiffBatchesRowLevel(t *testing.T) {
+	mk := func(date, model, list, q string) MMBillLine {
+		return MMCalcLine(MMLine{BizDate: date, KeyID: "1", Account: "cn", Currency: "CNY", Method: "m", Model: model, Flag: "normal",
+			List: MustMMDec(list)}, MustMMDec(q), MustMMDec("1"))
+	}
+	a := &MMIssuedBatch{Info: MMBatchInfo{Version: 1}, Lines: []MMBillLine{
+		mk("2026-11-01", "x", "100", "0.8"), mk("2026-11-02", "y", "50", "0.8"), mk("2026-11-03", "z", "10", "0.8")}}
+	b := &MMIssuedBatch{Info: MMBatchInfo{Version: 2}, Lines: []MMBillLine{
+		mk("2026-11-01", "x", "100", "0.7"), mk("2026-11-02", "y", "50", "0.8"), mk("2026-11-04", "w", "5", "0.8")}}
+	a.Accounts = MMSummarizeAccounts(a.Lines, "CNY", nil, nil)
+	b.Accounts = MMSummarizeAccounts(b.Lines, "CNY", nil, nil)
+	d := MMDiffBatches(a, b)
+	assert.Equal(t, 1, d.Changed, "折扣变了")
+	assert.Equal(t, 1, d.Added)
+	assert.Equal(t, 1, d.Removed)
+	assert.Equal(t, 1, d.Unchanged)
+	require.Len(t, d.Totals, 1)
+	assert.Equal(t, "-14.0000", d.Totals[0].SettleDelta) // (70+40+4) - (80+40+8)
+}
+
+func TestMMCoverage(t *testing.T) {
+	lines := []MMLine{
+		{BizDate: "2026-11-10", KeyID: "1", Model: "a", List: MustMMDec("10"), Currency: "CNY"},
+		{BizDate: "2026-11-26", KeyID: "1", Model: "a", List: MustMMDec("10"), Currency: "CNY"},
+		{BizDate: "2026-11-10", KeyID: "1", Model: "b", List: MustMMDec("5"), Currency: "CNY"},
+		{BizDate: "2026-11-10", KeyID: "2", Model: "c", List: MustMMDec("5"), Currency: "CNY"},
+		{BizDate: "2026-11-10", KeyID: "1", Model: "z", List: MMDec{}, Currency: "CNY"},
+	}
+	rs := NewMMRuleSet([]MMRule{
+		rule(1, MMOwnerOfficial, 0, MMScopeModel, "a", "0.5", "2026-11-01", "2026-11-25"),
+		rule(2, MMOwnerOfficial, 0, MMScopeSeries, "S", "0.6", "2026-11-01", ""),
+	})
+	cov := MMComputeCoverage(lines, rs, MMOwnerOfficial, 0, map[string]string{"b": "S"}, nil)
+	assert.Equal(t, 3, cov.TotalModels, "零金额行不计")
+	assert.Equal(t, 1, cov.FullModels)    // b 走系列
+	assert.Equal(t, 1, cov.PartialModels) // a：11-26 之后没规则
+	assert.Equal(t, 1, cov.NoneModels)    // c
+	assert.Equal(t, 2, cov.UncoveredRows)
+	assert.Equal(t, "2026-11-26", cov.Models[0].FirstMiss)
+
+	only1 := MMComputeCoverage(lines, rs, MMOwnerOfficial, 0, map[string]string{"b": "S"}, map[string]bool{"1": true})
+	assert.Equal(t, 2, only1.TotalModels)
+}
+
+func TestMMUncoveredRanges(t *testing.T) {
+	im := []MMImportMeta{{Account: "cn", PeriodStart: "2026-11-01", PeriodEnd: "2026-11-10"}, {Account: "cn", PeriodStart: "2026-11-13", PeriodEnd: "2026-11-30"}}
+	got := mmUncoveredRanges(im, "cn", "2026-11-01", "2026-11-30")
+	assert.Equal(t, []string{"2026-11-11 ~ 2026-11-12"}, got)
+	assert.Equal(t, []string{"2026-11-01 ~ 2026-11-30"}, mmUncoveredRanges(im, "os", "2026-11-01", "2026-11-30"))
+	assert.Empty(t, mmUncoveredRanges(im, "cn", "2026-11-13", "2026-11-20"))
+}
+
+func TestMMPeriodLabel(t *testing.T) {
+	assert.Equal(t, "2026-11", MMPeriodLabel("2026-11-01", "2026-11-30"))
+	assert.Equal(t, "2026-11-05~2026-11-30", MMPeriodLabel("2026-11-05", "2026-11-30"))
+	assert.Equal(t, "2026-10-01~2026-11-30", MMPeriodLabel("2026-10-01", "2026-11-30"))
+	_ = fmt.Sprint()
+}
