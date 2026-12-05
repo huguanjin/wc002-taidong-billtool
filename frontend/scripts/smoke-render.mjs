@@ -428,6 +428,16 @@ await scenario('上游计费方式页：空状态不得抛异常', ChannelModelB
   has: ['还没有维护过'],
 })
 
+console.log('检查二：MiniMax 账单页面渲染')
+const MmCustomers = await loadSfc('MmCustomers.vue')
+
+// 回归：新增一个还没绑定 Key 的客户后，接口里的 keys 可能缺失（空数组被省略），页面曾因此整页白屏。
+await scenario('MiniMax 客户管理：选中的客户没有 keys 字段 → 不得抛异常', MmCustomers, {
+  customers: [{ id: 1, name: '新客户', currency: '', fxRate: '', status: 'active', note: '', keyCount: 0 }],
+  selectedId: 1,
+  unbound: [],
+}, { has: ['新客户', '按原币种', '的 Key（0）'] })
+
 console.log('检查二：App.vue 各状态渲染')
 const App = await loadSfc('App.vue')
 

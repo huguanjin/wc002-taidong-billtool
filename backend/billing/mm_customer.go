@@ -20,7 +20,7 @@ type MMCustomer struct {
 	Note      string  `json:"note"`
 	KeyCount  int     `json:"keyCount"`
 	UpdatedAt string  `json:"updatedAt"`
-	Keys      []MMKey `json:"keys,omitempty"`
+	Keys      []MMKey `json:"keys"`
 }
 
 // MMCustomerInput 新增/编辑客户的入参。ID 为 0 表示新增。

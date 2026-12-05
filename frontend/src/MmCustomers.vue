@@ -29,6 +29,8 @@ async function loadCustomers() {
 }
 
 const selected = computed(() => customers.value.find((c) => c.id === selectedId.value) || null)
+// 没绑定任何 Key 的客户，接口里 keys 可能缺失（空数组会被省略），必须兜底，否则整页渲染报错变空白。
+const selectedKeys = computed(() => (selected.value && selected.value.keys) || [])
 const activeCustomers = computed(() => customers.value.filter((c) => c.status === 'active'))
 
 // ---------- 客户表单 ----------
@@ -221,10 +223,10 @@ defineExpose({ loadCustomers })
     </div>
 
     <div class="mm-card" v-if="selected">
-      <h3>「{{ selected.name }}」的 Key（{{ selected.keys.length }}）</h3>
+      <h3>「{{ selected.name }}」的 Key（{{ selectedKeys.length }}）</h3>
       <p class="mm-error" v-if="bindError">{{ bindError }}</p>
       <span class="mm-ok" v-if="bindMsg">{{ bindMsg }}</span>
-      <table class="mm-table" v-if="selected.keys.length > 0">
+      <table class="mm-table" v-if="selectedKeys.length > 0">
         <thead>
           <tr>
             <th>Key ID</th>
@@ -235,7 +237,7 @@ defineExpose({ loadCustomers })
           </tr>
         </thead>
         <tbody>
-          <tr v-for="bk in selected.keys" :key="bk.keyId">
+          <tr v-for="bk in selectedKeys" :key="bk.keyId">
             <td class="mono">{{ bk.keyId }}</td>
             <td>{{ bk.displayName }}</td>
             <td>{{ bk.lastPeriod }}</td>
