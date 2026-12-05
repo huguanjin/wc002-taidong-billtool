@@ -435,8 +435,26 @@ const MmCustomers = await loadSfc('MmCustomers.vue')
 await scenario('MiniMax 客户管理：选中的客户没有 keys 字段 → 不得抛异常', MmCustomers, {
   customers: [{ id: 1, name: '新客户', currency: '', fxRate: '', status: 'active', note: '', keyCount: 0 }],
   selectedId: 1,
+  showKeys: true,
   unbound: [],
-}, { has: ['新客户', '按原币种', '的 Key（0）'] })
+}, { has: ['新客户', '按原币种', '已绑定（0）', '还没有绑定任何 Key'] })
+
+const mmKey = (keyId, displayName, over = {}) => ({ keyId, displayName, latestName: displayName, customerId: 0, customerName: '', usage: [], ...over })
+await scenario('MiniMax 管理 Key 弹窗：模糊搜索 date 能匹配 Dataeyes，归属别人的不可勾选', MmCustomers, {
+  customers: [{ id: 1, name: '数眼', currency: '', fxRate: '', status: 'active', note: '', keyCount: 0, keys: [] }],
+  selectedId: 1,
+  showKeys: true,
+  unbound: [],
+  allKeys: [
+    mmKey('2067165316965737074', 'Dataeyes'),
+    mmKey('2124158788138181274', 'dataeyes-112226', { customerId: 2, customerName: '别家' }),
+    mmKey('2065349946021781603', 'wcnb'),
+  ],
+  searchQ: 'date',
+}, {
+  has: ['Dataeyes', 'dataeyes-112226', '已归属「别家」', '共 2 个匹配', '全选可绑定的（1）'],
+  hasNot: ['wcnb'],
+})
 
 console.log('检查二：App.vue 各状态渲染')
 const App = await loadSfc('App.vue')
