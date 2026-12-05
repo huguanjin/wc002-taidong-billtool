@@ -241,8 +241,9 @@ func mmNormalizeRule(in MMRuleInput) (MMRule, error) {
 	if err != nil {
 		return r, fmt.Errorf("折扣必须是数字")
 	}
-	if d.Cmp(MustMMDec("0.01")) < 0 || d.Cmp(MustMMDec("1")) > 0 {
-		return r, fmt.Errorf("折扣必须在 0.01 ~ 1.00 之间（1.00 = 原价）")
+	// 0 = 免费（官方限时免费体验等），1 = 原价。
+	if d.Sign() < 0 || d.Cmp(MustMMDec("1")) > 0 {
+		return r, fmt.Errorf("折扣必须在 0 ~ 1.00 之间（0 = 免费，1.00 = 原价）")
 	}
 	if !d.Equal(d.Round(4)) {
 		return r, fmt.Errorf("折扣最多保留 4 位小数")
@@ -899,9 +900,6 @@ func copyMMRules(cfg PGConfig, kind, srcOwner string, srcCustomer, dstCustomer i
 			disc = disc.Mul(factor).Round(4)
 			if disc.Cmp(one) > 0 {
 				disc = one
-			}
-			if disc.Cmp(MustMMDec("0.01")) < 0 {
-				disc = MustMMDec("0.01")
 			}
 		}
 		scope := r.Scope

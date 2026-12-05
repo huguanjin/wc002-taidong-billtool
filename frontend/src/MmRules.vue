@@ -497,7 +497,7 @@ defineExpose({ loadRules })
         <input v-model="queryText" type="text" class="mm-input" placeholder="按目标关键字筛选" />
       </div>
       <p class="mm-hint">
-        每个模型 / 系列建一条规则即可，默认长期有效。某段时间官方有临时调整时，点该规则右侧的「+ 子规则」填折扣和起止日期：子规则在这几天内优先生效，到期自动恢复，原规则不用改。优先级：子规则 &gt; 模型级 &gt; 系列级 &gt; 默认；折扣 1.00 = 原价。
+        每个模型 / 系列建一条规则即可，默认长期有效。某段时间官方有临时调整时，点该规则右侧的「+ 子规则」填折扣和起止日期：子规则在这几天内优先生效，到期自动恢复，原规则不用改。优先级：子规则 &gt; 模型级 &gt; 系列级 &gt; 默认；折扣 1.00 = 原价，0 = 免费。
       </p>
       <span class="mm-ok" v-if="message">{{ message }}</span>
       <p class="mm-error" v-if="error">{{ error }}</p>
@@ -672,7 +672,7 @@ defineExpose({ loadRules })
               <span class="mm-hint">所选目标各建一条同折扣的长期规则；任何一个与已有规则冲突则整批不保存。</span>
             </div>
             <label>
-              <span>折扣（0.01 ~ 1.00，1.00 = 原价）<em class="mm-req">*</em></span>
+              <span>折扣（0 ~ 1.00，0 = 免费，1.00 = 原价）<em class="mm-req">*</em></span>
               <input v-model="draft.discount" type="text" class="mm-input" placeholder="如 0.8" />
             </label>
             <label>
@@ -719,7 +719,7 @@ defineExpose({ loadRules })
               </select>
             </label>
             <label>
-              <span>折扣<em class="mm-req">*</em></span>
+              <span>折扣（0 ~ 1.00）<em class="mm-req">*</em></span>
               <input v-model="batch.discount" type="text" class="mm-input" />
             </label>
             <label>

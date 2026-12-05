@@ -231,6 +231,41 @@ func TestMMCustomerSettleCurrencyConvertsOnlyTheOtherCurrency(t *testing.T) {
 	assert.False(t, p.CanIssue)
 	assert.False(t, checkByCode(p, "fx").Passed)
 }
+
+// 官方限时免费体验：子规则折扣为 0，那几天结算为 0，到期恢复；0 是「已配置」，不能被当成未配置。
+func TestMMZeroDiscountMeansFreeNotUnconfigured(t *testing.T) {
+	r, err := mmNormalizeRule(MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: 1, Scope: MMScopeSeries, Kind: MMKindOverride,
+		Target: "M3", Discount: "0", StartDate: "2026-11-20", EndDate: "2026-11-22"})
+	require.NoError(t, err)
+	assert.True(t, r.Discount.IsZero())
+	r.ID = 7
+
+	fx := synthFixture()
+	p, err := MMComputeBill(fx.input(append(shuyanRules(), r)))
+	require.NoError(t, err)
+	free := 0
+	for _, l := range p.Lines {
+		if l.SeriesCode == "M3" && l.BizDate >= "2026-11-20" && l.BizDate <= "2026-11-22" {
+			free++
+			assert.True(t, l.Q.IsZero(), l.BizDate)
+			assert.True(t, l.R.IsZero(), l.BizDate)
+			assert.False(t, l.CustUnmatched, "折扣 0 是命中了规则，不是未配置")
+		}
+	}
+	assert.Equal(t, 3, free)
+	assert.True(t, checkByCode(p, "unmatched").Passed)
+	assert.True(t, p.CanIssue)
+	cn := accountOf(p, MMAccountCN)
+	assert.Equal(t, "400.0000", cn.ListTotal.Fixed(4), "免费的行仍计入结算原价")
+	assert.Equal(t, "122.0000", cn.SettleTotal.Fixed(4)) // (100+10)×0.8 + 40×0.85 + (200+50)×0
+	assert.Equal(t, "0.3050", cn.DiscRate)
+
+	// 导出与说明文本照常生成。
+	b := buildBatchFromPreview(t, p, fx.input(nil).Customer)
+	_, err = MMBuildCustomerWorkbook(b)
+	require.NoError(t, err)
+}
+
 func TestMMRuleConflictDetection(t *testing.T) {
 	existing := []MMRule{rule(1, MMOwnerCustomer, 7, MMScopeModel, "m1", "0.8", "2026-11-01", "2026-11-24")}
 	// 相邻不重叠
@@ -261,8 +296,8 @@ func TestMMNormalizeRuleValidation(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), want)
 	}
-	bad(func(i *MMRuleInput) { i.Discount = "0" }, "0.01")
-	bad(func(i *MMRuleInput) { i.Discount = "1.01" }, "0.01")
+	bad(func(i *MMRuleInput) { i.Discount = "-0.1" }, "0 ~ 1.00")
+	bad(func(i *MMRuleInput) { i.Discount = "1.01" }, "0 ~ 1.00")
 	bad(func(i *MMRuleInput) { i.Discount = "0.12345" }, "4 位")
 	bad(func(i *MMRuleInput) { i.Discount = "" }, "数字")
 	bad(func(i *MMRuleInput) { i.EndDate = "2026-10-31" }, "结束日期")

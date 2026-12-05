@@ -472,6 +472,37 @@ func TestPGMMSeriesCreateRenameDelete(t *testing.T) {
 	require.NoError(t, DeleteMMSeries(cfg, "临时", false, "tester"))
 }
 
+func TestPGMMZeroDiscountAllowedAfterMigratingOldConstraint(t *testing.T) {
+	cfg := testPG(t)
+	require.NoError(t, EnsureMMSchema(cfg))
+	db := openPG(t, cfg)
+	// 还原成老库的样子：折扣约束从 0.01 起（列级 CHECK 的默认名字）。
+	_, err := db.Exec(`ALTER TABLE mm_discount_rule DROP CONSTRAINT mm_discount_rule_discount_chk`)
+	require.NoError(t, err)
+	_, err = db.Exec(`ALTER TABLE mm_discount_rule ADD CONSTRAINT mm_discount_rule_discount_check CHECK (discount >= 0.01 AND discount <= 1)`)
+	require.NoError(t, err)
+	_, err = SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerOfficial, Scope: MMScopeSeries, Target: "H3", Discount: "0"}, "tester")
+	require.Error(t, err, "老约束下 0 存不进去")
+
+	require.NoError(t, EnsureMMSchema(cfg))
+	require.NoError(t, EnsureMMSchema(cfg))
+	_, err = SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerOfficial, Scope: MMScopeSeries, Target: "H3", Discount: "0.6"}, "tester")
+	require.NoError(t, err)
+	free, err := SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerOfficial, Scope: MMScopeSeries, Kind: MMKindOverride, Target: "H3",
+		Discount: "0", StartDate: "2026-08-12", EndDate: "2026-08-16", Note: "免费体验"}, "tester")
+	require.NoError(t, err)
+	assert.True(t, free.Discount.IsZero())
+	views, err := ListMMRules(cfg, MMRuleFilter{OwnerType: MMOwnerOfficial})
+	require.NoError(t, err)
+	require.Len(t, views, 2)
+
+	// 数据库层仍然挡住范围外的值。
+	_, err = db.Exec(`UPDATE mm_discount_rule SET discount = 1.5 WHERE id = $1`, free.ID)
+	assert.Error(t, err)
+	_, err = db.Exec(`UPDATE mm_discount_rule SET discount = -0.1 WHERE id = $1`, free.ID)
+	assert.Error(t, err)
+}
+
 func TestPGMMBillingEndToEnd(t *testing.T) {
 	cfg := testPG(t)
 	require.NoError(t, EnsureMMSchema(cfg))

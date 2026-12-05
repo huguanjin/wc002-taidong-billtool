@@ -106,7 +106,7 @@ func EnsureMMSchema(cfg PGConfig) error {
 			customer_id BIGINT NOT NULL DEFAULT 0,
 			scope TEXT NOT NULL CHECK (scope IN ('model','series','default')),
 			target TEXT NOT NULL DEFAULT '',
-			discount NUMERIC(10,4) NOT NULL CHECK (discount >= 0.01 AND discount <= 1),
+			discount NUMERIC(10,4) NOT NULL,
 			start_date DATE NOT NULL,
 			end_date DATE,
 			priority INT NOT NULL,
@@ -118,6 +118,10 @@ func EnsureMMSchema(cfg PGConfig) error {
 			CHECK ((owner_type = 'official' AND customer_id = 0) OR (owner_type = 'customer' AND customer_id > 0))
 		)`,
 		`CREATE INDEX IF NOT EXISTS mm_discount_rule_owner_idx ON mm_discount_rule (owner_type, customer_id, scope, target)`,
+		// 折扣范围 0 ~ 1：0 = 免费（官方限时免费体验）。老库里的约束是 0.01 起，换掉。
+		`ALTER TABLE mm_discount_rule DROP CONSTRAINT IF EXISTS mm_discount_rule_discount_check`,
+		`ALTER TABLE mm_discount_rule DROP CONSTRAINT IF EXISTS mm_discount_rule_discount_chk`,
+		`ALTER TABLE mm_discount_rule ADD CONSTRAINT mm_discount_rule_discount_chk CHECK (discount >= 0 AND discount <= 1)`,
 		// kind：base 总折扣 / override 子规则（临时优惠，优先级高于总折扣）。老库补列，老规则都是总折扣。
 		`ALTER TABLE mm_discount_rule ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'base' CHECK (kind IN ('base','override'))`,
 		`CREATE TABLE IF NOT EXISTS mm_bill_import (
