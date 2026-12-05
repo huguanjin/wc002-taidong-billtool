@@ -3,6 +3,7 @@ package billing
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -115,6 +116,64 @@ func TestParseMMBillAdaptsHeaderAndKeepsKeyStrings(t *testing.T) {
 	assert.Equal(t, "3.0000", sh.ListTotal.Fixed(4))
 	assert.Equal(t, "adjust", MMLineFlag(sh.Rows[2].List))
 	assert.Equal(t, 5, sh.Rows[0].SrcRow, "SrcRow 是原表行号")
+}
+
+// 官方账单末尾的「账户级调账」行（Key ID 写「未归属」）是对整个账户的补偿：
+// 不是 Key、不是模型；「统计口径」不是「计入」的行官方自己也不算，不导入。
+func buildMMBillWithAcctAdjust(t *testing.T, sheet, adjModel, adjAmount string, extra ...[]interface{}) []byte {
+	t.Helper()
+	f := excelize.NewFile()
+	defer f.Close()
+	_, err := f.NewSheet(sheet)
+	require.NoError(t, err)
+	_ = f.DeleteSheet("Sheet1")
+	rows := [][]interface{}{
+		{"说明：账期 2026-07-01 至 2026-07-31。"},
+		{"日期", "Key ID", "Key 名称", "接口 method", "模型 model", "输入用量", "输出用量", "总用量", "结算原价", "折后金额", "折扣率", "已抵扣代金券", "券后消耗", "统计口径"},
+		{"2026-07-01", "ID:2065349946021781603", "wcnb", "chatcompletion-v2", "MiniMax-M3-512k", 10, 5, 15, "100", "100", "1", "0", "100", "计入"},
+		{"2026-07-02", "ID:2065349946021781603", "wcnb", "chatcompletion-v2", "MiniMax-M3-512k", 10, 5, 15, "100", "78", "0.78", "8", "70", "计入"},
+		{"2026-07-03", "ID:2067165316965737074", "Dataeyes", "chatcompletion-v2", "MiniMax-M3-512k", 1, 1, 2, "50", "39", "0.78", "0", "39", "计入"},
+	}
+	rows = append(rows, extra...)
+	rows = append(rows, []interface{}{"2026-07-31", "未归属", "账户级调账", adjModel, adjModel, 1, 0, 1, adjAmount, adjAmount, "0", "0", adjAmount, "计入"})
+	for i, r := range rows {
+		cell, _ := excelize.CoordinatesToCellName(1, i+1)
+		require.NoError(t, f.SetSheetRow(sheet, cell, &r))
+	}
+	buf, err := f.WriteToBuffer()
+	require.NoError(t, err)
+	return buf.Bytes()
+}
+
+func TestParseMMBillAccountLevelAdjustIsNotAKeyOrModel(t *testing.T) {
+	data := buildMMBillWithAcctAdjust(t, "国内日模型明细", "账单调整", "-15",
+		[]interface{}{"2026-07-04", "ID:2067165316965737074", "Dataeyes", "video-generation", "MiniMax-H3-768P", 1, 1, 2, "40", "40", "1", "0", "40", "白名单排除"})
+	pf, err := ParseMMBill(data, "x.xlsx")
+	require.NoError(t, err)
+	sh := pf.Sheets[0]
+
+	require.Len(t, sh.Rows, 4, "3 行业务消耗 + 1 行调账；白名单排除的那行不导入")
+	adj := sh.Rows[3]
+	assert.True(t, adj.AcctAdjust)
+	assert.Empty(t, adj.KeyID, "调账行没有 Key")
+	assert.Equal(t, "账户级调账", adj.KeyName)
+	assert.Equal(t, MMFlagAcctAdjust, mmLineFlagOf(adj.KeyID, adj.List))
+	assert.Equal(t, 2, sh.KeyCount, "「未归属」不是 Key")
+	assert.Equal(t, 1, sh.ModelCount, "「账单调整」不是模型；被排除行的模型也不算")
+	assert.Equal(t, 1, sh.AcctAdjustRows)
+	assert.Equal(t, "-15.0000", sh.AcctAdjustNet.Fixed(4))
+	assert.Equal(t, "235.0000", sh.ListTotal.Fixed(4), "账单净额含调账：250 − 15，与官方总览同口径")
+
+	assert.Equal(t, 1, sh.ExcludedRows)
+	assert.Equal(t, "40.0000", sh.ExcludedList.Fixed(4))
+	require.NotEmpty(t, sh.Warnings)
+	assert.Contains(t, strings.Join(sh.Warnings, "\n"), "白名单排除 1 行")
+
+	// 有真实 Key ID 的行，哪怕名称里带「调账」，仍是这个 Key 的消费。
+	assert.False(t, mmIsAcctAdjust("ID:2065349946021781603", "账户级调账"))
+	assert.True(t, mmIsAcctAdjust("未归属", "账户级调账"))
+	assert.True(t, mmIsAcctAdjust("", "账户级调账"))
+	assert.False(t, mmIsAcctAdjust("ID:2065349946021781603", "wcnb"))
 }
 
 func TestParseMMBillRejectsSummarySheetOnly(t *testing.T) {

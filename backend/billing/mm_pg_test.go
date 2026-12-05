@@ -713,22 +713,28 @@ func TestPGMMDeleteImportRecomputesKeyPeriodsAndAudits(t *testing.T) {
 	assert.Error(t, DeleteMMImport(cfg, results[0].ImportID, "tester"))
 }
 
+// 账期重叠但不相同的两个批次（如先导了单月、又导了跨月累计）：同一天的消费会被记两次，出账必须阻断。
+// （账期完全相同的不算重叠——那是同一个月的新版本，直接覆盖，见下一个用例。）
 func TestPGMMOverlappingImportsBlockBilling(t *testing.T) {
 	cfg := testPG(t)
 	require.NoError(t, EnsureMMSchema(cfg))
-	_, _, err := mmImportNovember(t, cfg, false)
+	mk := func(hash, start, end string) *MMParsedFile {
+		return &MMParsedFile{FileName: hash + ".xlsx", FileHash: hash, Sheets: []MMParsedSheet{{
+			Account: "cn", Currency: "CNY", PeriodStart: start, PeriodEnd: end,
+			Rows:      []MMRawLine{{SrcRow: 8, BizDate: "2026-11-02", KeyID: keyDataeyes, KeyName: "Dataeyes", Method: "m", Model: "MiniMax-M3-512k", List: MustMMDec("1")}},
+			ListTotal: MustMMDec("1"), KeyCount: 1, ModelCount: 1}}}
+	}
+	_, err := MMImportSheet(cfg, mk("monthly", "2026-11-01", "2026-11-30"), MMImportOptions{Account: "cn", Actor: "t"})
 	require.NoError(t, err)
-	// 同账户同账期、但文件不同（hash 不同）的第二份导入：账期重叠，出账必须阻断。
-	pf := &MMParsedFile{FileName: "corrected.xlsx", FileHash: "other-hash", Sheets: []MMParsedSheet{{
-		Account: "cn", Currency: "CNY", PeriodStart: "2026-11-01", PeriodEnd: "2026-11-30",
-		Rows:      []MMRawLine{{SrcRow: 8, BizDate: "2026-11-02", KeyID: keyDataeyes, KeyName: "Dataeyes", Method: "m", Model: "MiniMax-M3-512k", List: MustMMDec("1")}},
-		ListTotal: MustMMDec("1"), KeyCount: 1, ModelCount: 1}}}
-	chk, err := MMCheckImport(cfg, "other-hash", "cn", "2026-11-01", "2026-11-30")
+	chk, err := MMCheckImport(cfg, "cumulative", "cn", "2026-10-01", "2026-11-30")
 	require.NoError(t, err)
 	assert.Nil(t, chk.Existing)
+	assert.Empty(t, chk.Replaces)
 	assert.Len(t, chk.Overlaps, 1, "导入前就能提示重叠")
-	_, err = MMImportSheet(cfg, pf, MMImportOptions{Account: "cn", Actor: "t"})
+	res, err := MMImportSheet(cfg, mk("cumulative", "2026-10-01", "2026-11-30"), MMImportOptions{Account: "cn", Actor: "t"})
 	require.NoError(t, err)
+	assert.Empty(t, res.Replaced, "账期不同的批次不会被自动覆盖")
+	assert.Equal(t, 2, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_bill_import`))
 
 	cust, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "数眼", Currency: "CNY", FxRate: "7.2"}, "t")
 	require.NoError(t, err)
@@ -738,4 +744,121 @@ func TestPGMMOverlappingImportsBlockBilling(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, checkByCode(pv, "import_overlap").Passed)
 	assert.False(t, pv.CanIssue)
+}
+
+// 官方每月给一份账单：同账户同账期再导入（哪怕是内容不同的新文件）是覆盖，不是累加。
+// 账户级调账行没有 Key：不进 Key / 模型主数据，不算未绑定的 Key，但留在明细里供盈亏核算。
+func TestPGMMReimportSameMonthReplacesAndKeepsAcctAdjust(t *testing.T) {
+	cfg := testPG(t)
+	require.NoError(t, EnsureMMSchema(cfg))
+	imp := func(data []byte, name string, overwrite bool) (*MMImportResult, error) {
+		pf, err := ParseMMBill(data, name)
+		require.NoError(t, err)
+		return MMImportSheet(cfg, pf, MMImportOptions{Account: MMAccountCN, Overwrite: overwrite, Actor: "tester"})
+	}
+	v1 := buildMMBillWithAcctAdjust(t, "国内日模型明细", "账单调整", "-15",
+		[]interface{}{"2026-07-05", "ID:2072241799606313087", "ephone", "chatcompletion-v2", "MiniMax-M2", 1, 1, 2, "9", "9", "1", "0", "9", "计入"})
+	r1, err := imp(v1, "网川云_2026年7月.xlsx", false)
+	require.NoError(t, err)
+	assert.Equal(t, 5, r1.RowCount)
+	assert.Equal(t, 1, r1.AcctAdjustRows)
+	assert.Equal(t, "-15.0000", r1.AcctAdjustNet)
+	assert.Equal(t, 3, r1.Keys.New, "三个业务 Key；「未归属」不是 Key")
+	assert.ElementsMatch(t, []string{"MiniMax-M3-512k", "MiniMax-M2"}, r1.NewModels, "「账单调整」不是模型")
+	assert.Equal(t, 0, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_key WHERE key_id = '未归属'`))
+	assert.Equal(t, 0, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_model WHERE model_name = '账单调整'`))
+	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_bill_line WHERE key_id IS NULL AND flag = 'acct_adjust'`))
+
+	// 同一份文件重复导入：仍要显式覆盖（幂等，不重复记账）。
+	_, err = imp(v1, "网川云_2026年7月.xlsx", false)
+	var dup *MMAlreadyImportedError
+	require.ErrorAs(t, err, &dup)
+
+	// 官方重新给了 7 月账单（调账金额变了、少了 ephone 的那行）：导入即覆盖。
+	v2 := buildMMBillWithAcctAdjust(t, "国内日模型明细", "账单调整", "-20")
+	pf2, err := ParseMMBill(v2, "网川云_2026年7月_更正.xlsx")
+	require.NoError(t, err)
+	chk, err := MMCheckImport(cfg, pf2.FileHash, MMAccountCN, "2026-07-01", "2026-07-31")
+	require.NoError(t, err)
+	assert.Nil(t, chk.Existing)
+	require.Len(t, chk.Replaces, 1, "导入前就告知会覆盖哪个批次")
+	assert.Equal(t, r1.ImportID, chk.Replaces[0].ID)
+	assert.Empty(t, chk.Overlaps)
+
+	r2, err := imp(v2, "网川云_2026年7月_更正.xlsx", false)
+	require.NoError(t, err)
+	require.Len(t, r2.Replaced, 1)
+	assert.Equal(t, r1.ImportID, r2.Replaced[0].ID)
+	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_bill_import`), "只剩新批次")
+	assert.Equal(t, 4, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_bill_line`), "行数是新文件的，不是 5 + 4")
+	var sum string
+	require.NoError(t, openPG(t, cfg).QueryRow(`SELECT SUM(list_amount)::text FROM mm_bill_line`).Scan(&sum))
+	assert.Equal(t, "230.0000", MustMMDec(sum).Fixed(4), "250 − 20")
+	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_audit_log WHERE action='import.replace'`))
+	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_key WHERE key_id='2072241799606313087' AND last_period IS NULL`),
+		"只在旧批次里出现过的 Key 保留在主数据里，但不再有消费账期")
+
+	// 出账：调账行不算「未绑定的 Key」，行数守恒；盈亏核算里单列并冲抵。
+	cust, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "数眼"}, "t")
+	require.NoError(t, err)
+	_, err = BindMMKeys(cfg, cust.ID, []string{"2065349946021781603", "2067165316965737074"}, "t")
+	require.NoError(t, err)
+	_, err = SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: cust.ID, Scope: MMScopeDefault, Discount: "0.8"}, "t")
+	require.NoError(t, err)
+	_, err = SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerOfficial, Scope: MMScopeModel, Target: "MiniMax-M3-512k", Discount: "0.78"}, "t")
+	require.NoError(t, err)
+	pv, err := PreviewMMBill(cfg, cust.ID, "2026-07-01", "2026-07-31", false)
+	require.NoError(t, err)
+	assert.True(t, checkByCode(pv, "rows").Passed, checkByCode(pv, "rows").Message)
+	assert.True(t, checkByCode(pv, "amount").Passed)
+	assert.True(t, checkByCode(pv, "unbound").Passed)
+	assert.Equal(t, 1, pv.Counts.AcctAdjust)
+	assert.Equal(t, 3, pv.Counts.Billed)
+	assert.True(t, pv.CanIssue, "%+v", pv.Checks)
+
+	rec, err := ComputeMMRecon(cfg, "2026-07-01", "2026-07-31")
+	require.NoError(t, err)
+	require.Len(t, rec.Accounts, 1)
+	a := rec.Accounts[0]
+	assert.Equal(t, "195.0000", a.Promised.Fixed(4))
+	assert.Equal(t, "209.0000", a.Net.Fixed(4))
+	assert.Equal(t, "-20.0000", a.AdjustAmount.Fixed(4))
+	assert.Equal(t, "-6.0000", a.Outstanding.Fixed(4), "多收 14，调账退 20")
+	assert.Equal(t, "200.0000", a.Settle.Fixed(4), "250 × 0.8")
+
+	cov, err := ComputeMMCoverage(cfg, MMOwnerOfficial, 0, "2026-07-01", "2026-07-31")
+	require.NoError(t, err)
+	assert.Equal(t, 1, cov.TotalModels, "覆盖率不把「账单调整」当模型")
+
+	// 回写官方账单：调账行不填折扣列，其余行照常。
+	vals, err := MMComputeWriteBack(cfg, pf2.FileHash)
+	require.NoError(t, err)
+	assert.Len(t, vals[MMAccountCN], 3)
+}
+
+// 老版本把「未归属」导成了一个 Key、把「账单调整」导成了模型：升级后启动时自动修正。
+func TestPGMMSchemaMigratesLegacyAcctAdjustKey(t *testing.T) {
+	cfg := testPG(t)
+	require.NoError(t, EnsureMMSchema(cfg))
+	db := openPG(t, cfg)
+	_, err := db.Exec(`INSERT INTO mm_key (key_id, latest_name) VALUES ('未归属','账户级调账'), ('2065349946021781603','wcnb')`)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO mm_model (model_name) VALUES ('账单调整'), ('MiniMax-M3-512k')`)
+	require.NoError(t, err)
+	var imp int64
+	require.NoError(t, db.QueryRow(`INSERT INTO mm_bill_import (file_hash, account, currency, period, period_start, period_end, row_count, list_total)
+		VALUES ('h','cn','CNY','2026-07-01~2026-07-31','2026-07-01','2026-07-31',2,85) RETURNING id`).Scan(&imp))
+	_, err = db.Exec(`INSERT INTO mm_bill_line (import_id, biz_date, key_id, key_name_raw, model, list_amount, flag) VALUES
+		($1,'2026-07-01','2065349946021781603','wcnb','MiniMax-M3-512k',100,'normal'),
+		($1,'2026-07-31','未归属','账户级调账','账单调整',-15,'adjust')`, imp)
+	require.NoError(t, err)
+
+	require.NoError(t, EnsureMMSchema(cfg))
+	require.NoError(t, EnsureMMSchema(cfg), "幂等")
+	assert.Equal(t, 0, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_key WHERE key_id = '未归属'`))
+	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_key`))
+	assert.Equal(t, 0, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_model WHERE model_name = '账单调整'`))
+	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_model WHERE model_name = 'MiniMax-M3-512k'`))
+	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_bill_line WHERE key_id IS NULL AND flag = 'acct_adjust' AND list_amount = -15`))
+	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_audit_log WHERE action = 'migrate.acct_adjust'`))
 }

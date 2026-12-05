@@ -61,6 +61,12 @@ type MMImportResult struct {
 	Keys        MMKeyStats `json:"keys"`
 	NewModels   []string   `json:"newModels"`
 	Warnings    []string   `json:"warnings"`
+	// 账户级调账（官方补偿行）：行数与券后金额，已含在 RowCount / ListTotal 里，不属于任何 Key。
+	AcctAdjustRows int    `json:"acctAdjustRows"`
+	AcctAdjustNet  string `json:"acctAdjustNet"`
+	ExcludedRows   int    `json:"excludedRows"`
+	// 被本次导入覆盖掉的同账户同账期批次（来自别的文件）。
+	Replaced []MMImportBrief `json:"replaced"`
 }
 
 // MMImportBrief 导入批次列表项。
@@ -90,10 +96,11 @@ func mmValidDate(s string) bool {
 	return err == nil
 }
 
-// MMCheckImport 预检：这份文件是否已导入、与哪些批次账期重叠。不写库。
+// MMCheckImport 预检：这份文件是否已导入、会覆盖哪些批次、与哪些批次账期重叠。不写库。
 type MMImportCheck struct {
 	Existing *MMImportBrief  `json:"existing"` // 同 hash+账户+账期
-	Overlaps []MMImportBrief `json:"overlaps"` // 同账户、账期重叠的其他批次
+	Replaces []MMImportBrief `json:"replaces"` // 同账户同账期、来自别的文件：导入即覆盖
+	Overlaps []MMImportBrief `json:"overlaps"` // 同账户、账期重叠但不相同的其他批次
 }
 
 func MMCheckImport(cfg PGConfig, fileHash, account, start, end string) (*MMImportCheck, error) {
@@ -102,7 +109,7 @@ func MMCheckImport(cfg PGConfig, fileHash, account, start, end string) (*MMImpor
 		return nil, err
 	}
 	defer db.Close()
-	out := &MMImportCheck{Overlaps: []MMImportBrief{}}
+	out := &MMImportCheck{Replaces: []MMImportBrief{}, Overlaps: []MMImportBrief{}}
 	if start == "" || end == "" {
 		return out, nil
 	}
@@ -111,11 +118,14 @@ func MMCheckImport(cfg PGConfig, fileHash, account, start, end string) (*MMImpor
 		return nil, err
 	}
 	for i := range all {
-		if all[i].FileHash == fileHash && all[i].Period == mmPeriodText(start, end) {
+		switch {
+		case all[i].Period != mmPeriodText(start, end):
+			out.Overlaps = append(out.Overlaps, all[i])
+		case all[i].FileHash == fileHash:
 			b := all[i]
 			out.Existing = &b
-		} else {
-			out.Overlaps = append(out.Overlaps, all[i])
+		default:
+			out.Replaces = append(out.Replaces, all[i])
 		}
 	}
 	return out, nil
@@ -132,6 +142,10 @@ func ListMMImports(cfg PGConfig) ([]MMImportBrief, error) {
 }
 
 func listMMImports(db *sql.DB, where string, args ...interface{}) ([]MMImportBrief, error) {
+	return listMMImportsQ(db, where, args...)
+}
+
+func listMMImportsQ(db mmQ, where string, args ...interface{}) ([]MMImportBrief, error) {
 	rows, err := db.Query(`
 		SELECT id, file_hash, file_name, account, currency, period, period_start::text, period_end::text,
 		       row_count, list_total::text, COALESCE(overview_total::text,''), key_count, model_count,
@@ -211,6 +225,8 @@ func MMImportSheet(cfg PGConfig, file *MMParsedFile, opt MMImportOptions) (*MMIm
 		Account: sh.Account, Currency: sh.Currency, Period: period, PeriodStart: start, PeriodEnd: end,
 		RowCount: len(sh.Rows), ListTotal: sh.ListTotal.Fixed(4), KeyCount: sh.KeyCount, ModelCount: sh.ModelCount,
 		NewModels: []string{}, Warnings: append([]string{}, sh.Warnings...),
+		AcctAdjustRows: sh.AcctAdjustRows, AcctAdjustNet: sh.AcctAdjustNet.Fixed(4), ExcludedRows: sh.ExcludedRows,
+		Replaced: []MMImportBrief{},
 	}
 	res.Keys.NewKeys, res.Keys.ChangedKeys = []string{}, []MMKeyChange{}
 
@@ -218,6 +234,9 @@ func MMImportSheet(cfg PGConfig, file *MMParsedFile, opt MMImportOptions) (*MMIm
 	keyIDs := make([]string, 0, sh.KeyCount)
 	seen := map[string]bool{}
 	for _, r := range sh.Rows {
+		if r.AcctAdjust {
+			continue // 账户级调账不属于任何 Key
+		}
 		if !seen[r.KeyID] {
 			seen[r.KeyID] = true
 			keyIDs = append(keyIDs, r.KeyID)
@@ -310,6 +329,40 @@ func MMImportSheet(cfg PGConfig, file *MMParsedFile, opt MMImportOptions) (*MMIm
 	}
 	res.ImportID = importID
 
+	// 按月覆盖、不累加：同账户同账期、来自别的文件的批次，由这次导入取代。
+	// （官方每月给一份账单，重新给的版本文件内容不同、hash 不同，但说的是同一个月。）
+	replaced, err := listMMImportsQ(tx, "WHERE account = $1 AND period = $2 AND id <> $3", sh.Account, period, importID)
+	if err != nil {
+		return nil, err
+	}
+	refreshKeys := append([]string{}, keyIDs...)
+	for _, old := range replaced {
+		krows, err := tx.Query(`SELECT DISTINCT key_id FROM mm_bill_line WHERE import_id=$1 AND key_id IS NOT NULL`, old.ID)
+		if err != nil {
+			return nil, fmt.Errorf("读取被覆盖批次失败: %w", err)
+		}
+		for krows.Next() {
+			var k string
+			if err := krows.Scan(&k); err != nil {
+				krows.Close()
+				return nil, err
+			}
+			if !seen[k] {
+				seen[k] = true
+				refreshKeys = append(refreshKeys, k)
+			}
+		}
+		krows.Close()
+		if _, err := tx.Exec(`DELETE FROM mm_bill_import WHERE id=$1`, old.ID); err != nil {
+			return nil, fmt.Errorf("覆盖旧批次失败: %w", err)
+		}
+		if err := mmAudit(tx, opt.Actor, "import.replace", fmt.Sprintf("import#%d", old.ID), old,
+			map[string]interface{}{"replacedBy": importID, "fileName": file.FileName, "fileHash": file.FileHash}); err != nil {
+			return nil, err
+		}
+		res.Replaced = append(res.Replaced, old)
+	}
+
 	// Key 主数据：名称取该 Key 在本文件里日期最晚的那条；比库里更旧的账单不覆盖现名。
 	type keyInfo struct {
 		latestName string
@@ -319,6 +372,9 @@ func MMImportSheet(cfg PGConfig, file *MMParsedFile, opt MMImportOptions) (*MMIm
 	}
 	infos := map[string]*keyInfo{}
 	for _, r := range sh.Rows {
+		if r.AcctAdjust {
+			continue
+		}
 		ki := infos[r.KeyID]
 		if ki == nil {
 			ki = &keyInfo{names: map[string]string{}}
@@ -381,6 +437,9 @@ func MMImportSheet(cfg PGConfig, file *MMParsedFile, opt MMImportOptions) (*MMIm
 	// 模型主数据：新模型默认「未分类」。
 	methodCount := map[string]map[string]int{}
 	for _, r := range sh.Rows {
+		if r.AcctAdjust {
+			continue // 「账单调整 / manual_refund」不是模型
+		}
 		if methodCount[r.Model] == nil {
 			methodCount[r.Model] = map[string]int{}
 		}
@@ -411,7 +470,7 @@ func MMImportSheet(cfg PGConfig, file *MMParsedFile, opt MMImportOptions) (*MMIm
 	if err := mmInsertLines(tx, importID, sh.Rows); err != nil {
 		return nil, err
 	}
-	if err := mmRefreshKeyPeriods(tx, keyIDs); err != nil {
+	if err := mmRefreshKeyPeriods(tx, refreshKeys); err != nil {
 		return nil, err
 	}
 	if !res.Overwritten {
@@ -459,9 +518,13 @@ func mmInsertLines(tx *sql.Tx, importID int64, rows []MMRawLine) error {
 				fmt.Fprintf(&sb, "$%d", j*cols+c+1)
 			}
 			sb.WriteString(")")
-			args = append(args, importID, r.SrcRow, r.BizDate, r.KeyID, r.KeyName, r.Method, r.Model,
+			var keyID interface{}
+			if !r.AcctAdjust {
+				keyID = r.KeyID
+			}
+			args = append(args, importID, r.SrcRow, r.BizDate, keyID, r.KeyName, r.Method, r.Model,
 				r.InQty.Fixed(6), r.OutQty.Fixed(6), r.Total.Fixed(6), r.List.Fixed(6), r.Disc.Fixed(6), r.Rate.Fixed(6),
-				r.Voucher.Fixed(6), r.Net.Fixed(6), nullDecVal(r.ManualCust), nullDecVal(r.ManualOff), MMLineFlag(r.List))
+				r.Voucher.Fixed(6), r.Net.Fixed(6), nullDecVal(r.ManualCust), nullDecVal(r.ManualOff), mmLineFlagOf(r.KeyID, r.List))
 		}
 		if _, err := tx.Exec(sb.String(), args...); err != nil {
 			return fmt.Errorf("写入账单明细失败: %w", err)
@@ -507,7 +570,7 @@ func DeleteMMImport(cfg PGConfig, id int64, actor string) error {
 	defer tx.Rollback()
 
 	var keyIDs []string
-	rows, err := tx.Query(`SELECT DISTINCT key_id FROM mm_bill_line WHERE import_id=$1`, id)
+	rows, err := tx.Query(`SELECT DISTINCT key_id FROM mm_bill_line WHERE import_id=$1 AND key_id IS NOT NULL`, id)
 	if err != nil {
 		return err
 	}

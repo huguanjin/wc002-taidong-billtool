@@ -14,6 +14,7 @@ import MmSeries from './MmSeries.vue'
 import MmCustomers from './MmCustomers.vue'
 import MmRules from './MmRules.vue'
 import MmBills from './MmBills.vue'
+import MmRecon from './MmRecon.vue'
 import { copyText, selectElementText } from './clipboard'
 
 // 顶层页面切换：出账（默认）、账单任务、客户信息、渠道成本倍率。
@@ -55,6 +56,7 @@ const menu = [
       { page: 'mmOfficial', label: '模型折扣维护' },
       { page: 'mmCustDisc', label: '客户折扣管理' },
       { page: 'mmBills', label: '客户账单出具' },
+      { page: 'mmRecon', label: '盈亏核算（官方对账）' },
     ],
   },
 ]
@@ -1203,6 +1205,10 @@ async function handleSubmit() {
     />
     <MmBills
       v-if="activePage === 'mmBills'"
+      @unauthorized="authenticated = false"
+    />
+    <MmRecon
+      v-if="activePage === 'mmRecon'"
       @unauthorized="authenticated = false"
     />
 

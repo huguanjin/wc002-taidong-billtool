@@ -57,9 +57,13 @@ async function parseFiles() {
   }
 }
 
+// 同账户同账期、来自别的文件的批次：导入即覆盖（按月覆盖，不累加）。
+const replacesOf = (s) => (s.check && s.check.replaces) || []
+
 function sheetState(s) {
   if (s.needPeriod && (!s.start || !s.end)) return '请确认账期'
   if (s.check && s.check.existing) return s.overwrite ? '将覆盖已导入批次' : '已导入'
+  if (replacesOf(s).length > 0) return '将覆盖该账期原有批次'
   return '待导入'
 }
 
@@ -277,6 +281,7 @@ defineExpose({ loadImports })
         </div>
         <span class="mm-hint">
           支持一次选多个文件（月度、累计都可以）。表头行自动识别，账期从说明行或文件名解析；解析不到会请你手动确认，不会猜。
+          同一账户同一账期再次导入（哪怕是官方重新给的新文件）会覆盖原有批次，不会累加。
         </span>
         <p class="mm-error" v-if="importError">{{ importError }}</p>
       </div>
@@ -311,11 +316,14 @@ defineExpose({ loadImports })
                   <div class="mm-hint" v-else>来源：{{ sheet.periodSource === 'filename' ? '文件名' : '说明行' }}</div>
                 </td>
                 <td class="num">{{ sheet.rowCount }}</td>
-                <td class="num">{{ groupDigits(sheet.listTotal) }}</td>
+                <td class="num">
+                  {{ groupDigits(sheet.listTotal) }}
+                  <div class="mm-hint" v-if="sheet.acctAdjustRows > 0">含账户级调账 {{ groupDigits(sheet.acctAdjustNet) }}</div>
+                </td>
                 <td class="num">{{ sheet.keyCount }}</td>
                 <td class="num">{{ sheet.modelCount }}</td>
                 <td>
-                  <span class="mm-badge" :class="sheet.check && sheet.check.existing ? 'warn' : 'ok'">{{ sheetState(sheet) }}</span>
+                  <span class="mm-badge" :class="(sheet.check && sheet.check.existing) || replacesOf(sheet).length > 0 ? 'warn' : 'ok'">{{ sheetState(sheet) }}</span>
                 </td>
                 <td>
                   <label v-if="sheet.check && sheet.check.existing">
@@ -324,8 +332,14 @@ defineExpose({ loadImports })
                   <label v-else><input v-model="sheet.include" type="checkbox" /> 导入</label>
                 </td>
               </tr>
-              <tr v-if="sheet.warnings.length > 0 || (sheet.check && sheet.check.overlaps && sheet.check.overlaps.length > 0)">
+              <tr v-if="sheet.warnings.length > 0 || sheet.acctAdjustRows > 0 || replacesOf(sheet).length > 0 || (sheet.check && sheet.check.overlaps && sheet.check.overlaps.length > 0)">
                 <td colspan="9">
+                  <div class="mm-hint" v-if="sheet.acctAdjustRows > 0">
+                    含 {{ sheet.acctAdjustRows }} 行账户级调账（官方补偿，金额 {{ groupDigits(sheet.acctAdjustNet) }}）：不属于任何 Key，不进客户账单，在「盈亏核算」里冲抵官方多收的部分。
+                  </div>
+                  <div class="mm-warn" v-for="rp in replacesOf(sheet)" :key="'r' + rp.id">
+                    ⚠ 该账期已有导入批次 #{{ rp.id }}（{{ rp.fileName }}，{{ rp.rowCount }} 行，{{ rp.importedAt }}）：导入后将被本文件覆盖，不会累加；已出账的账单快照不受影响。
+                  </div>
                   <div class="mm-warn" v-for="(w, wi) in sheet.warnings" :key="'w' + wi">⚠ {{ w }}</div>
                   <div class="mm-warn" v-for="ov in (sheet.check && sheet.check.overlaps) || []" :key="'o' + ov.id">
                     ⚠ 与已导入的批次 #{{ ov.id }}（{{ ov.fileName }}，{{ ov.period }}）账期重叠，出账时会被阻断，请确认是否需要先删除其一
@@ -362,12 +376,18 @@ defineExpose({ loadImports })
           </thead>
           <tbody>
             <tr v-for="res in results" :key="res.importId">
-              <td>{{ res.fileName }}<span class="mm-badge warn" v-if="res.overwritten" style="margin-left: 4px">已覆盖</span></td>
+              <td>
+                {{ res.fileName }}<span class="mm-badge warn" v-if="res.overwritten || (res.replaced || []).length > 0" style="margin-left: 4px">已覆盖</span>
+                <div class="mm-hint" v-for="old in res.replaced || []" :key="'rp' + old.id">覆盖了批次 #{{ old.id }}（{{ old.fileName }}，{{ old.rowCount }} 行）</div>
+              </td>
               <td>{{ accountLabel(res.account) }}</td>
               <td>{{ res.currency }}</td>
               <td>{{ res.period }}</td>
               <td class="num">{{ res.rowCount }}</td>
-              <td class="num">{{ groupDigits(res.listTotal) }}</td>
+              <td class="num">
+                {{ groupDigits(res.listTotal) }}
+                <div class="mm-hint" v-if="res.acctAdjustRows > 0">含账户级调账 {{ res.acctAdjustRows }} 行 {{ groupDigits(res.acctAdjustNet) }}</div>
+              </td>
               <td class="num">{{ res.keyCount }}</td>
               <td class="num">{{ res.modelCount }}</td>
               <td>

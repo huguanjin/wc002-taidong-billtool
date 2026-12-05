@@ -15,7 +15,7 @@ func MMComputeWriteBack(cfg PGConfig, fileHash string) (map[string]map[int]MMWri
 	rows, err := db.Query(`
 		SELECT i.account, l.src_row, l.biz_date::text, l.key_id, l.model, l.list_amount::text
 		FROM mm_bill_line l JOIN mm_bill_import i ON i.id = l.import_id
-		WHERE i.file_hash = $1 AND l.src_row > 0`, fileHash)
+		WHERE i.file_hash = $1 AND l.src_row > 0 AND l.key_id IS NOT NULL`, fileHash)
 	if err != nil {
 		return nil, fmt.Errorf("读取导入明细失败: %w", err)
 	}

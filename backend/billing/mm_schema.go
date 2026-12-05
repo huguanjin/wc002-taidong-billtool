@@ -148,7 +148,7 @@ func EnsureMMSchema(cfg PGConfig) error {
 			import_id BIGINT NOT NULL REFERENCES mm_bill_import(id) ON DELETE CASCADE,
 			src_row INT NOT NULL DEFAULT 0,
 			biz_date DATE NOT NULL,
-			key_id TEXT NOT NULL REFERENCES mm_key(key_id),
+			key_id TEXT REFERENCES mm_key(key_id),
 			key_name_raw TEXT NOT NULL DEFAULT '',
 			method TEXT NOT NULL DEFAULT '',
 			model TEXT NOT NULL,
@@ -168,6 +168,8 @@ func EnsureMMSchema(cfg PGConfig) error {
 			rule_id_off BIGINT,
 			flag TEXT NOT NULL DEFAULT 'normal'
 		)`,
+		// key_id 为空 = 账户级调账行（不属于任何 Key）。老库去掉非空约束。
+		`ALTER TABLE mm_bill_line ALTER COLUMN key_id DROP NOT NULL`,
 		`CREATE INDEX IF NOT EXISTS mm_bill_line_import_idx ON mm_bill_line (import_id)`,
 		`CREATE INDEX IF NOT EXISTS mm_bill_line_key_date_idx ON mm_bill_line (key_id, biz_date)`,
 		`CREATE INDEX IF NOT EXISTS mm_bill_line_date_idx ON mm_bill_line (biz_date)`,
@@ -248,6 +250,10 @@ func EnsureMMSchema(cfg PGConfig) error {
 		}
 	}
 
+	if err := mmMigrateAcctAdjust(db); err != nil {
+		return err
+	}
+
 	// 预置系列；已存在的不改（用户可能改过名称/排序）。
 	seeds := []struct {
 		code, name string
@@ -263,6 +269,61 @@ func EnsureMMSchema(cfg PGConfig) error {
 		}
 	}
 	return nil
+}
+
+// mmMigrateAcctAdjust 修正老版本导入的账户级调账行：当时把 Key ID 一栏的「未归属」当成了一个 Key、
+// 把「账单调整 / manual_refund」当成了模型。这里把这些行改成无 Key 的调账行，并清掉那个假 Key 与假模型。幂等。
+func mmMigrateAcctAdjust(db *sql.DB) error {
+	const legacyKey = "未归属"
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM mm_key WHERE key_id = $1`, legacyKey).Scan(&n); err != nil {
+		return fmt.Errorf("检查账户级调账历史数据失败: %w", err)
+	}
+	if n == 0 {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var models []string
+	rows, err := tx.Query(`SELECT DISTINCT model FROM mm_bill_line WHERE key_id = $1`, legacyKey)
+	if err != nil {
+		return fmt.Errorf("迁移账户级调账失败: %w", err)
+	}
+	for rows.Next() {
+		var m string
+		if err := rows.Scan(&m); err != nil {
+			rows.Close()
+			return err
+		}
+		models = append(models, m)
+	}
+	rows.Close()
+	res, err := tx.Exec(`UPDATE mm_bill_line SET key_id = NULL, flag = $2 WHERE key_id = $1`, legacyKey, MMFlagAcctAdjust)
+	if err != nil {
+		return fmt.Errorf("迁移账户级调账失败: %w", err)
+	}
+	moved, _ := res.RowsAffected()
+	for _, q := range []string{
+		`DELETE FROM mm_customer_key WHERE key_id = $1`,
+		`DELETE FROM mm_key WHERE key_id = $1`,
+	} {
+		if _, err := tx.Exec(q, legacyKey); err != nil {
+			return fmt.Errorf("迁移账户级调账失败: %w", err)
+		}
+	}
+	// 只在调账行里出现过的「模型」不是模型；真有 Key 在用的不动。
+	if _, err := tx.Exec(`DELETE FROM mm_model m WHERE m.model_name = ANY($1)
+		AND NOT EXISTS (SELECT 1 FROM mm_bill_line l WHERE l.model = m.model_name AND l.key_id IS NOT NULL)`, models); err != nil {
+		return fmt.Errorf("迁移账户级调账失败: %w", err)
+	}
+	if err := mmAudit(tx, "system", "migrate.acct_adjust", "key#"+legacyKey,
+		map[string]interface{}{"lines": moved, "models": models}, nil); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // mmExecer 抽象 *sql.DB / *sql.Tx，审计写入在调用方的事务里完成。

@@ -120,6 +120,9 @@ func registerMMRoutes(mux *http.ServeMux) {
 	reg("/api/mm/bills/void", http.MethodPost, mmBillVoid)
 	reg("/api/mm/bills/diff", http.MethodGet, mmBillDiff)
 	reg("/api/mm/writeback", http.MethodPost, mmWriteBack)
+	// 盈亏核算（官方对账）
+	reg("/api/mm/recon", http.MethodPost, mmRecon)
+	reg("/api/mm/recon/export", http.MethodPost, mmReconExport)
 	reg("/api/mm/audit", http.MethodGet, mmAuditList)
 }
 
@@ -141,6 +144,9 @@ type mmSheetPreview struct {
 	ModelCount   int                    `json:"modelCount"`
 	Warnings     []string               `json:"warnings"`
 	Check        *billing.MMImportCheck `json:"check"`
+	// 账户级调账（官方补偿行）：已含在行数与结算原价合计里。
+	AcctAdjustRows int    `json:"acctAdjustRows"`
+	AcctAdjustNet  string `json:"acctAdjustNet"`
 }
 
 type mmFilePreview struct {
@@ -202,6 +208,7 @@ func mmImportPreview(w http.ResponseWriter, r *http.Request, cfg billing.PGConfi
 				PeriodStart: sh.PeriodStart, PeriodEnd: sh.PeriodEnd, PeriodSource: sh.PeriodSource,
 				NeedPeriod: sh.PeriodStart == "", RowCount: len(sh.Rows), ListTotal: sh.ListTotal.Fixed(4),
 				KeyCount: sh.KeyCount, ModelCount: sh.ModelCount, Warnings: append([]string{}, sh.Warnings...),
+				AcctAdjustRows: sh.AcctAdjustRows, AcctAdjustNet: sh.AcctAdjustNet.Fixed(4),
 			}
 			if !sp.NeedPeriod {
 				if sp.Check, err = billing.MMCheckImport(cfg, pf.FileHash, sh.Account, sh.PeriodStart, sh.PeriodEnd); err != nil {
@@ -903,6 +910,58 @@ func mmWriteBack(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
 	}
 	if err := billing.MMWriteBackOfficial(orig, out, vals); err != nil {
 		httpError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"fileName": name, "downloadUrl": "/api/download/" + jobID + "/mm"})
+}
+
+type mmReconReq struct {
+	Month       string `json:"month"`
+	PeriodStart string `json:"periodStart"`
+	PeriodEnd   string `json:"periodEnd"`
+}
+
+func mmReconCompute(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) *billing.MMRecon {
+	var in mmReconReq
+	if !decodeJSONBody(w, r, &in) {
+		return nil
+	}
+	start, end, err := mmPeriodArgs(in.Month, in.PeriodStart, in.PeriodEnd)
+	if err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return nil
+	}
+	rec, err := billing.ComputeMMRecon(cfg, start, end)
+	if err != nil {
+		mmFail(w, err)
+		return nil
+	}
+	return rec
+}
+
+// mmRecon 盈亏核算：整个账期的承诺价、券后、客户结算、毛利，以及官方还应补偿多少。仅内部。
+func mmRecon(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
+	rec := mmReconCompute(w, r, cfg)
+	if rec == nil {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"recon": rec, "summaryText": billing.MMReconText(rec)})
+}
+
+func mmReconExport(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
+	rec := mmReconCompute(w, r, cfg)
+	if rec == nil {
+		return
+	}
+	data, err := billing.MMBuildReconWorkbook(rec)
+	if err != nil {
+		httpError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	name := billing.MMReconExportName(rec)
+	jobID, _, err := mmRegisterDownload(data, name)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"fileName": name, "downloadUrl": "/api/download/" + jobID + "/mm"})

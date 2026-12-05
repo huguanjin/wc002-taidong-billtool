@@ -338,6 +338,7 @@ type MMRowCounts struct {
 	ZeroExcluded int `json:"zeroExcluded"` // 零金额排除行数
 	Unassigned   int `json:"unassigned"`   // 未绑定客户的 Key 的行
 	OtherCust    int `json:"otherCust"`    // 其他客户的行
+	AcctAdjust   int `json:"acctAdjust"`   // 账户级调账行（官方补偿，不属于任何 Key / 客户）
 }
 
 // MMBillPreview 出账预览。
@@ -390,8 +391,15 @@ func MMComputeBill(in MMBillInput) (*MMBillPreview, error) {
 	allList := map[string]MMDec{}
 	unclassified := map[string]bool{}
 
+	acctAdj := map[string]MMDec{}
 	for _, l := range in.Lines {
 		allList[l.Account] = allList[l.Account].Add(l.List)
+		if l.KeyID == "" {
+			// 账户级调账：官方对整个账户的补偿，不进任何客户的账单，也不算「未绑定的 Key」。
+			p.Counts.AcctAdjust++
+			acctAdj[l.Account] = acctAdj[l.Account].Add(l.Net)
+			continue
+		}
 		owner := in.KeyOwner[l.KeyID]
 		switch {
 		case owner == 0:
@@ -481,10 +489,14 @@ func MMComputeBill(in MMBillInput) (*MMBillPreview, error) {
 
 	// 1. 行数守恒
 	c := p.Counts
-	sumRows := c.Billed + c.ZeroExcluded + c.Unassigned + c.OtherCust
+	sumRows := c.Billed + c.ZeroExcluded + c.Unassigned + c.OtherCust + c.AcctAdjust
+	rowsMsg := fmt.Sprintf("导入行数 %d = 出账 %d（含调账 %d）+ 零金额排除 %d + 未绑定客户 %d + 其他客户 %d",
+		c.Imported, c.Billed, c.Adjust, c.ZeroExcluded, c.Unassigned, c.OtherCust)
+	if c.AcctAdjust > 0 {
+		rowsMsg += fmt.Sprintf(" + 账户级调账 %d", c.AcctAdjust)
+	}
 	add(MMCheck{Code: "rows", Title: "行数守恒", Level: "block", Passed: c.Imported == sumRows,
-		Message: fmt.Sprintf("导入行数 %d = 出账 %d（含调账 %d）+ 零金额排除 %d + 未绑定客户 %d + 其他客户 %d = %d",
-			c.Imported, c.Billed, c.Adjust, c.ZeroExcluded, c.Unassigned, c.OtherCust, sumRows)})
+		Message: fmt.Sprintf("%s = %d", rowsMsg, sumRows)})
 
 	// 2. 金额守恒（容差 0.01）
 	tol := MustMMDec("0.01")
@@ -582,6 +594,18 @@ func MMComputeBill(in MMBillInput) (*MMBillPreview, error) {
 	}
 	add(MMCheck{Code: "adjust", Title: "负数 / 调账行（单独标区，不进正常消耗合计）", Level: "info", Passed: len(adjItems) == 0,
 		Message: map[bool]string{true: "无调账行", false: fmt.Sprintf("%d 行调账/退款，已单列，不计入正常消耗合计", len(adjItems))}[len(adjItems) == 0], Items: adjItems})
+
+	// 9.1 账户级调账（仅内部提示）：官方对整个账户的补偿，与客户无关。
+	if c.AcctAdjust > 0 {
+		var items []string
+		for _, a := range accs {
+			if d, ok := acctAdj[a]; ok {
+				items = append(items, fmt.Sprintf("%s账户：%s", MMAccountLabel(a), d.Fixed(4)))
+			}
+		}
+		add(MMCheck{Code: "acct_adjust", Title: "内部：账户级调账（官方补偿）", Level: "info", Passed: false,
+			Message: fmt.Sprintf("账期内有 %d 行账户级调账，不归属任何 Key，不进客户账单；与官方承诺价的差额见「盈亏核算」", c.AcctAdjust), Items: items})
+	}
 
 	// 10. 内部预警：毛利 < 0（仅内部可见）
 	var marginItems []string

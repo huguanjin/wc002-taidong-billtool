@@ -600,6 +600,66 @@ await scenario('MiniMax 模型系列管理：改名时提示影响范围', MmSer
 }, { has: ['编辑系列「M3」', '2 个模型', '3 条折扣规则'] })
 await scenario('MiniMax 模型系列管理：空状态不得抛异常', MmSeries, { loaded: true, seriesList: [], models: [] }, { has: ['还没有系列'] })
 
+const MmImport = await loadSfc('MmImport.vue')
+const mmSheet = (over = {}) => ({
+  account: 'cn', accountLabel: '国内', currency: 'CNY', start: '2026-07-01', end: '2026-07-31', periodSource: 'sheet', needPeriod: false,
+  rowCount: 450, listTotal: '34620.2408', keyCount: 9, modelCount: 12, warnings: [], include: true, overwrite: false,
+  acctAdjustRows: 0, acctAdjustNet: '0.0000', check: { existing: null, replaces: [], overlaps: [] }, ...over,
+})
+await scenario('MiniMax 导入：账户级调账单列；同账期已有批次 → 提示将覆盖而不是累加', MmImport, {
+  previews: [{ fileName: '网川云_2026年7月.xlsx', fileHash: 'h', done: false, busy: false, message: '', sheets: [mmSheet({
+    acctAdjustRows: 1, acctAdjustNet: '-3847.2100',
+    check: { existing: null, overlaps: [], replaces: [{ id: 3, fileName: '旧版.xlsx', rowCount: 449, importedAt: '2026-08-02 10:00:00' }] },
+  })] }],
+}, {
+  has: ['含账户级调账 -3,847.2100', '不属于任何 Key', '将覆盖该账期原有批次', '批次 #3（旧版.xlsx，449 行', '不会累加'],
+  hasNot: ['出账时会被阻断'],
+})
+await scenario('MiniMax 导入：没有调账、没有同账期批次 → 不出多余提示', MmImport, {
+  previews: [{ fileName: 'a.xlsx', fileHash: 'h', done: false, busy: false, message: '', sheets: [mmSheet()] }],
+}, { has: ['待导入'], hasNot: ['账户级调账', '将覆盖该账期原有批次'] })
+await scenario('MiniMax 导入结果：覆盖了哪个批次、调账多少', MmImport, {
+  results: [{ importId: 9, fileName: '更正.xlsx', account: 'cn', currency: 'CNY', period: '2026-07-01~2026-07-31', rowCount: 450, listTotal: '34620.2408',
+    keyCount: 9, modelCount: 12, overwritten: false, acctAdjustRows: 1, acctAdjustNet: '-3847.2100',
+    keys: { new: 0, changed: 0, unchanged: 9, changedKeys: [] }, newModels: [], replaced: [{ id: 3, fileName: '旧版.xlsx', rowCount: 449 }] }],
+}, { has: ['已覆盖', '覆盖了批次 #3（旧版.xlsx，449 行）', '含账户级调账 1 行 -3,847.2100'] })
+await scenario('MiniMax 导入结果：老接口没带 replaced 字段 → 不得抛异常', MmImport, {
+  results: [{ importId: 9, fileName: 'a.xlsx', account: 'cn', currency: 'CNY', period: 'p', rowCount: 1, listTotal: '1.0000', keyCount: 1, modelCount: 1,
+    keys: { new: 1, changed: 0, unchanged: 0, changedKeys: [] }, newModels: [] }],
+}, { has: ['a.xlsx'], hasNot: ['已覆盖'] })
+
+const MmRecon = await loadSfc('MmRecon.vue')
+const reconAcc = (over = {}) => ({
+  account: 'cn', accountLabel: '国内', currency: 'CNY', rows: 3, list: '250.0000', disc: '217.0000', voucher: '8.0000', net: '209.0000',
+  promised: '195.0000', overPromise: '14.0000', discGap: '22.0000', settle: '160.0000', boundNet: '170.0000', margin: '-10.0000', marginRate: '-0.0625',
+  unboundKeys: 1, adjustRows: 1, adjustAmount: '-15.0000', netWithAdjust: '194.0000', outstanding: '-1.0000',
+  keys: [
+    { keyId: '2067165316965737074', keyName: 'Dataeyes', customerId: 1, customerName: '数眼', rows: 2, list: '200.0000', disc: '178.0000', voucher: '8.0000',
+      net: '170.0000', promised: '156.0000', settle: '160.0000', margin: '-10.0000', marginRate: '-0.0625', overPromise: '14.0000', verdict: '亏损' },
+    { keyId: '2065349946021781603', keyName: 'wcnb', customerId: 0, customerName: '', rows: 1, list: '50.0000', disc: '39.0000', voucher: '0.0000',
+      net: '39.0000', promised: '39.0000', settle: '0.0000', margin: '0.0000', marginRate: '', overPromise: '0.0000', verdict: '未绑定' },
+  ],
+  gaps: [{ keyId: '2067165316965737074', keyName: 'Dataeyes', customerName: '数眼', model: 'MiniMax-M3-512k', promised: '0.78', actualRate: '1.0000',
+    rows: 1, list: '100.0000', gap: '22.0000', first: '2026-11-01', last: '2026-11-01', effectiveFrom: '2026-11-02' }],
+  gapRows: 1, gapList: '100.0000', gapTotal: '22.0000',
+  adjusts: [{ bizDate: '2026-11-30', method: '账单调整', model: '账单调整', amount: '-15.0000' }], ...over,
+})
+await scenario('MiniMax 盈亏核算：调账补过头 → 显示已多补；亏损 Key 标出，未绑定的不算毛利', MmRecon, {
+  recon: { periodStart: '2026-11-01', periodEnd: '2026-11-30', warnings: ['国内账户有 1 个 Key 没有绑定客户'], accounts: [reconAcc()] },
+  summaryText: '【MiniMax 折扣对账】',
+}, {
+  has: ['官方已多补', '达夫承诺价', '195.0000', '账户级调账（1 行）', '-15.0000', '2026-11-30 账单调整', '亏损', '未绑定', '-6.25%',
+    '折扣未生效', '2026-11-01 ~ 2026-11-01', '2026-11-02', '复制说明文本', '需要留意'],
+  hasNot: ['官方仍应补偿</div>'],
+})
+await scenario('MiniMax 盈亏核算：没补够 → 显示仍应补偿；没有未生效项时给出说明', MmRecon, {
+  recon: { periodStart: '2026-11-01', periodEnd: '2026-11-30', warnings: [], accounts: [reconAcc({ outstanding: '14.0000', adjustRows: 0, adjustAmount: '0.0000', adjusts: [], gaps: [] })] },
+}, { has: ['官方仍应补偿', '14.0000', '没有实际折扣高于承诺折扣'], hasNot: ['官方已多补', '需要留意'] })
+await scenario('MiniMax 盈亏核算：空页面与缺字段不得抛异常', MmRecon, { recon: { accounts: [{ account: 'os', accountLabel: '海外', currency: 'USD' }] } }, {
+  has: ['海外账户（USD）', '官方已补齐'],
+})
+await scenario('MiniMax 盈亏核算：未核算时只有工具栏', MmRecon, {}, { has: ['核算', '导出盈亏核算 xlsx'], hasNot: ['分 Key 盈亏'] })
+
 console.log('检查二：App.vue 各状态渲染')
 const App = await loadSfc('App.vue')
 

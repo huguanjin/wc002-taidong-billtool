@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -57,6 +58,8 @@ type MMRawLine struct {
 	// 人工补全版里已填写的折扣，仅作对账参照，计算引擎不使用。
 	ManualOff  *MMDec
 	ManualCust *MMDec
+	// 账户级调账行（见 mmIsAcctAdjust）：不属于任何 Key，KeyID 为空。
+	AcctAdjust bool
 }
 
 // MMParsedSheet 一个明细 sheet 的解析结果。
@@ -72,9 +75,16 @@ type MMParsedSheet struct {
 	ListTotal     MMDec  // 行内结算原价合计
 	OverviewTotal *MMDec // 总览页里的结算原价（有缓存值才有）
 	OverviewKeys  int    // 总览页里的 Key 数，0 表示没读到
-	KeyCount      int
+	KeyCount      int    // 业务 Key 数（不含账户级调账）
 	ModelCount    int
 	Warnings      []string
+	// 账户级调账：行数、结算原价合计、券后消耗合计（都已含在 Rows / ListTotal 里）。
+	AcctAdjustRows int
+	AcctAdjustList MMDec
+	AcctAdjustNet  MMDec
+	// 统计口径不是「计入」的行（如「白名单排除」）：官方自己的汇总也不算它们，不导入。
+	ExcludedRows int
+	ExcludedList MMDec
 }
 
 // MMParsedFile 一个文件的解析结果。
@@ -112,6 +122,7 @@ var mmColumnAliases = map[string][]string{
 	"off_amt":   {"达夫总折扣对应金额", "官方折扣金额"},
 	"cust_rate": {"客户折扣"},
 	"cust_amt":  {"客户结算金额"},
+	"scope":     {"统计口径"},
 }
 
 func mmNormHeader(s string) string {
@@ -470,6 +481,7 @@ func mmParseDetailSheet(sheet, account string, rows [][]string, fileName string)
 
 	keys := map[string]bool{}
 	models := map[string]bool{}
+	excluded := map[string]int{}
 	for ri := hi + 1; ri < len(rows); ri++ {
 		row := rows[ri]
 		if mmBlankRow(row) {
@@ -487,17 +499,21 @@ func mmParseDetailSheet(sheet, account string, rows [][]string, fileName string)
 		if err != nil {
 			return nil, wrap(err)
 		}
-		keyID, err := NormalizeMMKeyID(keyRaw)
-		if err != nil {
-			return nil, wrap(err)
+		keyName := mmCell(row, cols, "key_name")
+		acctAdjust := mmIsAcctAdjust(keyRaw, keyName)
+		keyID := ""
+		if !acctAdjust {
+			if keyID, err = NormalizeMMKeyID(keyRaw); err != nil {
+				return nil, wrap(err)
+			}
 		}
 		model := mmCell(row, cols, "model")
 		if model == "" {
 			return nil, wrap(fmt.Errorf("模型为空"))
 		}
 		line := MMRawLine{
-			SrcRow: rowNo, BizDate: date, KeyID: keyID,
-			KeyName: mmCell(row, cols, "key_name"), Method: mmCell(row, cols, "method"), Model: model,
+			SrcRow: rowNo, BizDate: date, KeyID: keyID, AcctAdjust: acctAdjust,
+			KeyName: keyName, Method: mmCell(row, cols, "method"), Model: model,
 		}
 		for _, fld := range []struct {
 			name string
@@ -528,10 +544,31 @@ func mmParseDetailSheet(sheet, account string, rows [][]string, fileName string)
 			line.ManualCust = &d
 		}
 
+		if scope := mmCell(row, cols, "scope"); scope != "" && scope != "计入" {
+			sh.ExcludedRows++
+			sh.ExcludedList = sh.ExcludedList.Add(line.List)
+			excluded[scope]++
+			continue
+		}
 		sh.Rows = append(sh.Rows, line)
 		sh.ListTotal = sh.ListTotal.Add(line.List)
+		if acctAdjust {
+			sh.AcctAdjustRows++
+			sh.AcctAdjustList = sh.AcctAdjustList.Add(line.List)
+			sh.AcctAdjustNet = sh.AcctAdjustNet.Add(line.Net)
+			continue
+		}
 		keys[keyID] = true
 		models[model] = true
+	}
+	if sh.ExcludedRows > 0 {
+		var parts []string
+		for k, n := range excluded {
+			parts = append(parts, fmt.Sprintf("%s %d 行", k, n))
+		}
+		sort.Strings(parts)
+		sh.Warnings = append(sh.Warnings, fmt.Sprintf("有 %d 行的「统计口径」不是「计入」（%s，结算原价合计 %s），官方汇总不计这些行，系统也不导入",
+			sh.ExcludedRows, strings.Join(parts, "、"), sh.ExcludedList.Fixed(4)))
 	}
 	if len(sh.Rows) == 0 {
 		return nil, fmt.Errorf("sheet「%s」没有任何明细行", sheet)
@@ -559,6 +596,31 @@ func mmBlankRow(row []string) bool {
 		}
 	}
 	return true
+}
+
+// MMFlagAcctAdjust 账户级调账行的标记。
+const MMFlagAcctAdjust = "acct_adjust"
+
+// mmIsAcctAdjust 判断是不是「账户级调账」行。
+//
+// 官方按月给的账单里，上游折扣常常没到位（折扣率写着 1，券后 = 原价），官方会在明细末尾补一行负数来冲抵：
+// 国内的接口 / 模型写「账单调整」，海外写「manual_refund」，Key ID 一栏是「未归属」，Key 名称是「账户级调账」。
+// 它是整个账户的调整，不属于任何 Key，也不是一个模型——不能进 Key / 模型主数据，更不能进任何客户的账单。
+// 有真实 Key ID（纯数字）的行一律按 Key 的消费处理，哪怕名称里带「调账」。
+func mmIsAcctAdjust(keyRaw, keyName string) bool {
+	k := strings.TrimSpace(mmKeyPrefixRe.ReplaceAllString(strings.TrimSpace(keyRaw), ""))
+	if mmKeyDigitsRe.MatchString(k) {
+		return false
+	}
+	return k == "未归属" || strings.Contains(keyName, "账户级调")
+}
+
+// mmLineFlagOf 一行的类型：没有 Key 的是账户级调账，其余按金额判断。
+func mmLineFlagOf(keyID string, list MMDec) string {
+	if keyID == "" {
+		return MMFlagAcctAdjust
+	}
+	return MMLineFlag(list)
 }
 
 // MMLineFlag 行类型：负数视为调账/退款，零金额单独标记。

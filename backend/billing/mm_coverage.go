@@ -53,8 +53,8 @@ func MMComputeCoverage(lines []MMLine, rules *MMRuleSet, ownerType string, custo
 		if keyFilter != nil && !keyFilter[l.KeyID] {
 			continue
 		}
-		if MMLineFlag(l.List) == "zero" {
-			continue
+		if l.KeyID == "" || MMLineFlag(l.List) == "zero" {
+			continue // 账户级调账不是模型消费；零金额行不需要折扣
 		}
 		series := modelSeries[l.Model]
 		if series == "" {
@@ -155,7 +155,7 @@ func ComputeMMCoverage(cfg PGConfig, ownerType string, customerID int64, start, 
 	rows, err := db.Query(`
 		SELECT l.biz_date::text, l.key_id, l.model, l.list_amount::text, i.currency
 		FROM mm_bill_line l JOIN mm_bill_import i ON i.id = l.import_id
-		WHERE l.biz_date BETWEEN $1 AND $2`, start, end)
+		WHERE l.biz_date BETWEEN $1 AND $2 AND l.key_id IS NOT NULL`, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("读取明细失败: %w", err)
 	}

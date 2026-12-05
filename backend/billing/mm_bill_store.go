@@ -40,107 +40,16 @@ func loadMMBillInput(q mmQ, customerID int64, start, end string, includeZero boo
 		DBListTotals: map[string]MMDec{}, OverlappingBills: []string{},
 	}
 
-	rows, err := q.Query(`
-		SELECT l.id, l.import_id, l.src_row, l.biz_date::text, l.key_id, l.key_name_raw, l.method, l.model,
-		       l.in_qty::text, l.out_qty::text, l.total_qty::text, l.list_amount::text, l.disc_amount::text,
-		       l.disc_rate::text, l.voucher::text, l.net_amount::text, l.q_cust::text, l.o_off::text, i.account, i.currency
-		FROM mm_bill_line l JOIN mm_bill_import i ON i.id = l.import_id
-		WHERE l.biz_date BETWEEN $1 AND $2
-		ORDER BY i.account, l.biz_date, l.key_id, l.src_row, l.id`, start, end)
-	if err != nil {
-		return nil, fmt.Errorf("读取账单明细失败: %w", err)
-	}
-	for rows.Next() {
-		var l MMLine
-		var inQ, outQ, totQ, list, disc, rate, vou, net string
-		var qc, oo sql.NullString
-		if err := rows.Scan(&l.ID, &l.ImportID, &l.SrcRow, &l.BizDate, &l.KeyID, &l.KeyNameRaw, &l.Method, &l.Model,
-			&inQ, &outQ, &totQ, &list, &disc, &rate, &vou, &net, &qc, &oo, &l.Account, &l.Currency); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		l.InQty, l.OutQty, l.TotalQty = MustMMDec(inQ), MustMMDec(outQ), MustMMDec(totQ)
-		l.List, l.Disc, l.Rate, l.Voucher, l.Net = MustMMDec(list), MustMMDec(disc), MustMMDec(rate), MustMMDec(vou), MustMMDec(net)
-		if qc.Valid {
-			d := MustMMDec(qc.String)
-			l.ManualCust = &d
-		}
-		if oo.Valid {
-			d := MustMMDec(oo.String)
-			l.ManualOff = &d
-		}
-		l.Flag = MMLineFlag(l.List)
-		in.Lines = append(in.Lines, l)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
+	if in.Lines, err = mmLoadPeriodLines(q, start, end); err != nil {
 		return nil, err
 	}
-	rows.Close()
 
 	if err := q.QueryRow(`SELECT COUNT(*) FROM mm_bill_line WHERE biz_date BETWEEN $1 AND $2`, start, end).Scan(&in.DBRowCount); err != nil {
 		return nil, err
 	}
 
-	rows, err = q.Query(`SELECT key_id, customer_id FROM mm_customer_key`)
-	if err != nil {
+	if in.KeyOwner, in.OwnerNames, in.KeyNames, err = mmLoadKeyMeta(q); err != nil {
 		return nil, err
-	}
-	for rows.Next() {
-		var k string
-		var c int64
-		if err := rows.Scan(&k, &c); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		in.KeyOwner[k] = c
-	}
-	rows.Close()
-	rows, err = q.Query(`SELECT id, name FROM mm_customer`)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var id int64
-		var n string
-		if err := rows.Scan(&id, &n); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		in.OwnerNames[id] = n
-	}
-	rows.Close()
-
-	latest := map[string]string{}
-	aliases := map[string][]string{}
-	rows, err = q.Query(`SELECT key_id, latest_name FROM mm_key`)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var k, n string
-		if err := rows.Scan(&k, &n); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		latest[k] = n
-	}
-	rows.Close()
-	rows, err = q.Query(`SELECT key_id, name FROM mm_key_alias ORDER BY period DESC, name`)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var k, n string
-		if err := rows.Scan(&k, &n); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		aliases[k] = append(aliases[k], n)
-	}
-	rows.Close()
-	for k, n := range latest {
-		in.KeyNames[k] = MMKeyDisplayName(n, aliases[k])
 	}
 
 	if in.ModelSeries, err = mmLoadModelSeriesQ(q); err != nil {
@@ -157,7 +66,7 @@ func loadMMBillInput(q mmQ, customerID int64, start, end string, includeZero boo
 	}
 	in.Rules = NewMMRuleSet(append(off, cr...))
 
-	rows, err = q.Query(`SELECT id, account, currency, period_start::text, period_end::text, row_count, list_total::text,
+	rows, err := q.Query(`SELECT id, account, currency, period_start::text, period_end::text, row_count, list_total::text,
 		COALESCE(overview_total::text,''), file_name FROM mm_bill_import
 		WHERE period_start <= $2::date AND period_end >= $1::date ORDER BY id`, start, end)
 	if err != nil {
@@ -218,6 +127,115 @@ func loadMMBillInput(q mmQ, customerID int64, start, end string, includeZero boo
 	}
 	rows.Close()
 	return in, nil
+}
+
+// mmLoadPeriodLines 读账期内全部导入明细（含其他客户、未绑定、账户级调账的行）。
+func mmLoadPeriodLines(q mmQ, start, end string) ([]MMLine, error) {
+	var out []MMLine
+	rows, err := q.Query(`
+		SELECT l.id, l.import_id, l.src_row, l.biz_date::text, COALESCE(l.key_id,''), l.key_name_raw, l.method, l.model,
+		       l.in_qty::text, l.out_qty::text, l.total_qty::text, l.list_amount::text, l.disc_amount::text,
+		       l.disc_rate::text, l.voucher::text, l.net_amount::text, l.q_cust::text, l.o_off::text, i.account, i.currency
+		FROM mm_bill_line l JOIN mm_bill_import i ON i.id = l.import_id
+		WHERE l.biz_date BETWEEN $1 AND $2
+		ORDER BY i.account, l.biz_date, l.key_id NULLS LAST, l.src_row, l.id`, start, end)
+	if err != nil {
+		return nil, fmt.Errorf("读取账单明细失败: %w", err)
+	}
+	for rows.Next() {
+		var l MMLine
+		var inQ, outQ, totQ, list, disc, rate, vou, net string
+		var qc, oo sql.NullString
+		if err := rows.Scan(&l.ID, &l.ImportID, &l.SrcRow, &l.BizDate, &l.KeyID, &l.KeyNameRaw, &l.Method, &l.Model,
+			&inQ, &outQ, &totQ, &list, &disc, &rate, &vou, &net, &qc, &oo, &l.Account, &l.Currency); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		l.InQty, l.OutQty, l.TotalQty = MustMMDec(inQ), MustMMDec(outQ), MustMMDec(totQ)
+		l.List, l.Disc, l.Rate, l.Voucher, l.Net = MustMMDec(list), MustMMDec(disc), MustMMDec(rate), MustMMDec(vou), MustMMDec(net)
+		if qc.Valid {
+			d := MustMMDec(qc.String)
+			l.ManualCust = &d
+		}
+		if oo.Valid {
+			d := MustMMDec(oo.String)
+			l.ManualOff = &d
+		}
+		l.Flag = mmLineFlagOf(l.KeyID, l.List)
+		out = append(out, l)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	return out, nil
+}
+
+// mmLoadKeyMeta 读 Key 的归属（key → 客户 ID）、客户名称、Key 展示名（现名 / 曾用名）。
+func mmLoadKeyMeta(q mmQ) (owner map[string]int64, ownerNames map[int64]string, keyNames map[string]string, err error) {
+	owner, ownerNames, keyNames = map[string]int64{}, map[int64]string{}, map[string]string{}
+	rows, err := q.Query(`SELECT key_id, customer_id FROM mm_customer_key`)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for rows.Next() {
+		var k string
+		var c int64
+		if err := rows.Scan(&k, &c); err != nil {
+			rows.Close()
+			return nil, nil, nil, err
+		}
+		owner[k] = c
+	}
+	rows.Close()
+	rows, err = q.Query(`SELECT id, name FROM mm_customer`)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for rows.Next() {
+		var id int64
+		var n string
+		if err := rows.Scan(&id, &n); err != nil {
+			rows.Close()
+			return nil, nil, nil, err
+		}
+		ownerNames[id] = n
+	}
+	rows.Close()
+
+	latest := map[string]string{}
+	aliases := map[string][]string{}
+	rows, err = q.Query(`SELECT key_id, latest_name FROM mm_key`)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for rows.Next() {
+		var k, n string
+		if err := rows.Scan(&k, &n); err != nil {
+			rows.Close()
+			return nil, nil, nil, err
+		}
+		latest[k] = n
+	}
+	rows.Close()
+	rows, err = q.Query(`SELECT key_id, name FROM mm_key_alias ORDER BY period DESC, name`)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for rows.Next() {
+		var k, n string
+		if err := rows.Scan(&k, &n); err != nil {
+			rows.Close()
+			return nil, nil, nil, err
+		}
+		aliases[k] = append(aliases[k], n)
+	}
+	rows.Close()
+	for k, n := range latest {
+		keyNames[k] = MMKeyDisplayName(n, aliases[k])
+	}
+	return owner, ownerNames, keyNames, nil
 }
 
 func mmLoadModelSeriesQ(q mmQ) (map[string]string, error) {

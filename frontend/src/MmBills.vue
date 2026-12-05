@@ -372,6 +372,10 @@ defineExpose({ loadBatches })
             <div class="mm-stat"><div class="k">零金额排除</div><div class="v">{{ preview.counts.zeroExcluded }}</div></div>
             <div class="mm-stat"><div class="k">未绑定客户</div><div class="v">{{ preview.counts.unassigned }}</div></div>
             <div class="mm-stat"><div class="k">其他客户</div><div class="v">{{ preview.counts.otherCust }}</div></div>
+            <div class="mm-stat" v-if="preview.counts.acctAdjust > 0">
+              <div class="k">账户级调账</div>
+              <div class="v">{{ preview.counts.acctAdjust }}</div>
+            </div>
           </div>
           <ul class="mm-check-list">
             <li v-for="ck in preview.checks" :key="ck.code" :class="checkClass(ck)">

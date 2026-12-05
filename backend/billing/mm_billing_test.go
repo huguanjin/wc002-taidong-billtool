@@ -383,6 +383,166 @@ func TestMMZeroDiscountMeansFreeNotUnconfigured(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// 账户级调账是官方对整个账户的补偿：不进任何客户的账单，也不该被当成「有消费但没绑定客户的 Key」逼着确认。
+func TestMMBillAccountAdjustIsNotAnUnboundKey(t *testing.T) {
+	fx := synthFixture()
+	base, err := MMComputeBill(fx.input(shuyanRules()))
+	require.NoError(t, err)
+
+	in := fx.input(shuyanRules())
+	in.Lines = append(append([]MMLine{}, in.Lines...), MMLine{ID: 99, ImportID: 1, SrcRow: 99, BizDate: "2026-11-30", KeyNameRaw: "账户级调账",
+		Method: "账单调整", Model: "账单调整", List: MustMMDec("-30"), Disc: MustMMDec("-30"), Net: MustMMDec("-30"),
+		Flag: MMFlagAcctAdjust, Account: MMAccountCN, Currency: "CNY"})
+	in.DBRowCount++
+	in.DBListTotals = map[string]MMDec{MMAccountCN: fx.totals[MMAccountCN].Add(MustMMDec("-30")), MMAccountOS: fx.totals[MMAccountOS]}
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, p.Counts.AcctAdjust)
+	assert.Equal(t, base.Counts.Unassigned, p.Counts.Unassigned, "调账行不算未绑定")
+	assert.True(t, checkByCode(p, "unbound").Passed)
+	assert.True(t, checkByCode(p, "rows").Passed, "行数仍守恒：%s", checkByCode(p, "rows").Message)
+	assert.True(t, checkByCode(p, "amount").Passed)
+	assert.Equal(t, base.CanIssue, p.CanIssue)
+	assert.Equal(t, base.NeedConfirm, p.NeedConfirm, "不会多出需要确认的项")
+	c := checkByCode(p, "acct_adjust")
+	assert.Equal(t, "info", c.Level)
+	assert.Equal(t, []string{"国内账户：-30.0000"}, c.Items)
+
+	assert.Len(t, p.Lines, len(base.Lines), "调账行不进客户账单")
+	assert.Equal(t, accountOf(base, MMAccountCN).SettleTotal.Fixed(6), accountOf(p, MMAccountCN).SettleTotal.Fixed(6))
+	assert.Equal(t, 0, accountOf(p, MMAccountCN).AdjustRows, "它也不是客户账单里单列的调账/退款")
+
+	// 折扣覆盖率同样不把它当模型。
+	cov := MMComputeCoverage(in.Lines, in.Rules, MMOwnerOfficial, 0, in.ModelSeries, nil)
+	for _, m := range cov.Models {
+		assert.NotEqual(t, "账单调整", m.Model)
+	}
+}
+
+// 盈亏核算：承诺价、券后、客户结算、毛利；账户级调账冲抵官方多收的部分。
+func TestMMReconPromisedVsBilledAndCompensation(t *testing.T) {
+	const keyA, keyB = keyDataeyes, "2065349946021781603"
+	line := func(id int64, date, key, name, list, disc, voucher string) MMLine {
+		return MMLine{ID: id, ImportID: 1, SrcRow: int(id) + 7, BizDate: date, KeyID: key, KeyNameRaw: name, Method: "chatcompletion-v2",
+			Model: "MiniMax-M3-512k", List: MustMMDec(list), Disc: MustMMDec(disc), Voucher: MustMMDec(voucher),
+			Rate: MustMMDec(disc).MustQuo(MustMMDec(list)), Account: MMAccountCN, Currency: "CNY"}
+	}
+	in := MMReconInput{
+		PeriodStart: "2026-11-01", PeriodEnd: "2026-11-30",
+		Lines: []MMLine{
+			line(1, "2026-11-01", keyA, "Dataeyes", "100", "100", "0"), // 折扣没生效：按原价收
+			line(2, "2026-11-02", keyA, "Dataeyes", "100", "78", "8"),  // 生效了，还抵了 8 的券
+			line(3, "2026-11-03", keyB, "wcnb", "50", "39", "0"),       // 未绑定客户的 Key
+			{ID: 4, ImportID: 1, SrcRow: 11, BizDate: "2026-11-30", KeyNameRaw: "账户级调账", Method: "账单调整", Model: "账单调整",
+				List: MustMMDec("-15"), Disc: MustMMDec("-15"), Net: MustMMDec("-15"), Flag: MMFlagAcctAdjust, Account: MMAccountCN, Currency: "CNY"},
+		},
+		KeyOwner: map[string]int64{keyA: 1}, OwnerNames: map[int64]string{1: "数眼"},
+		KeyNames: map[string]string{keyA: "Dataeyes", keyB: "wcnb"}, ModelSeries: map[string]string{"MiniMax-M3-512k": "M3"},
+		Rules: NewMMRuleSet([]MMRule{
+			rule(1, MMOwnerOfficial, 0, MMScopeSeries, "M3", "0.78", "2026-01-01", ""),
+			rule(2, MMOwnerCustomer, 1, MMScopeDefault, "", "0.8", "2026-01-01", ""),
+		}),
+		Imports: []MMImportMeta{{ID: 1, Account: MMAccountCN, Currency: "CNY", PeriodStart: "2026-11-01", PeriodEnd: "2026-11-30"}},
+	}
+	r := MMComputeRecon(in)
+	require.Len(t, r.Accounts, 1)
+	a := r.Accounts[0]
+
+	assert.Equal(t, 3, a.Rows, "调账不算业务行")
+	assert.Equal(t, "250.0000", a.List.Fixed(4))
+	assert.Equal(t, "217.0000", a.Disc.Fixed(4))
+	assert.Equal(t, "209.0000", a.Net.Fixed(4), "券后 = 折后 217 − 代金券 8")
+	assert.Equal(t, "195.0000", a.Promised.Fixed(4), "承诺价 = 250 × 0.78")
+	assert.Equal(t, "14.0000", a.OverPromise.Fixed(4), "官方多收 = 209 − 195")
+	assert.Equal(t, "22.0000", a.DiscGap.Fixed(4), "折扣差 = 217 − 195，代金券 8 是冲减项")
+	assert.Equal(t, "-15.0000", a.AdjustAmount.Fixed(4))
+	assert.Equal(t, "194.0000", a.NetWithAdjust.Fixed(4))
+	assert.Equal(t, "-1.0000", a.Outstanding.Fixed(4), "14 − 15：调账补过头 1")
+
+	// 客户结算与毛利只算已绑定客户的 Key；绝不拿折后金额乘客户折扣。
+	assert.Equal(t, "160.0000", a.Settle.Fixed(4), "200 × 0.8")
+	assert.Equal(t, "170.0000", a.BoundNet.Fixed(4))
+	assert.Equal(t, "-10.0000", a.Margin.Fixed(4))
+	assert.Equal(t, 1, a.UnboundKeys)
+	assert.Equal(t, "39.0000", a.UnboundNet.Fixed(4))
+	require.Len(t, a.Keys, 2)
+	assert.Equal(t, keyA, a.Keys[0].KeyID)
+	assert.Equal(t, "亏损", a.Keys[0].Verdict)
+	assert.Equal(t, "14.0000", a.Keys[0].OverPromise.Fixed(4))
+	assert.Equal(t, "未绑定", a.Keys[1].Verdict)
+	assert.Equal(t, "0.0000", a.Keys[1].OverPromise.Fixed(4))
+
+	// 折扣未生效：只有 11-01 那一行，11-02 起按承诺折扣结算。
+	require.Len(t, a.Gaps, 1)
+	g := a.Gaps[0]
+	assert.Equal(t, []interface{}{keyA, "0.78", "1.0000", 1, "100.0000", "22.0000", "2026-11-01", "2026-11-01", "2026-11-02"},
+		[]interface{}{g.KeyID, g.Promised, g.ActualRate, g.Rows, g.List.Fixed(4), g.Gap.Fixed(4), g.First, g.Last, g.EffectiveFrom})
+	assert.Contains(t, strings.Join(r.Warnings, "\n"), "1 个 Key")
+
+	text := MMReconText(r)
+	assert.Contains(t, text, "券后比承诺价高 14.0000")
+	assert.Contains(t, text, "已多补 1.0000 CNY")
+
+	// 没有调账的月份：多收的 14 全额待补。
+	in.Lines = in.Lines[:3]
+	r2 := MMComputeRecon(in)
+	assert.Equal(t, "14.0000", r2.Accounts[0].Outstanding.Fixed(4))
+	assert.Contains(t, MMReconText(r2), "仍需补偿 14.0000 CNY")
+
+	// 导出：明细的承诺金额 / 客户结算 / 差额 / 毛利是公式，且带缓存值。
+	data, err := MMBuildReconWorkbook(r)
+	require.NoError(t, err)
+	f, err := excelize.OpenReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer f.Close()
+	assert.Equal(t, []string{"总览", "国内分Key", "国内日模型明细", "折扣未生效分析"}, f.GetSheetList())
+	raw := excelize.Options{RawCellValue: true}
+	cell := func(sheet, c string) (string, string) {
+		fm, err := f.GetCellFormula(sheet, c)
+		require.NoError(t, err)
+		v, err := f.GetCellValue(sheet, c, raw)
+		require.NoError(t, err)
+		return fm, v
+	}
+	const d = "国内日模型明细"
+	for c, want := range map[string][2]string{
+		"N6": {"K6-M6", "70"}, "P6": {"J6*O6", "78"}, "R6": {"J6*Q6", "80"}, "S6": {"N6-P6", "-8"}, "T6": {"R6-N6", "10"},
+		"P7": {"J7*O7", "39"}, "R7": {"", ""}, "T7": {"", ""}, // 未绑定客户：客户结算与毛利留空
+		"J8": {"SUM(J5:J7)", "250"}, "N8": {"SUM(N5:N7)", "209"}, "P8": {"SUM(P5:P7)", "195"}, "R8": {"SUM(R5:R7)", "160"},
+		"N11": {"K11-M11", "-15"},
+	} {
+		fm, v := cell(d, c)
+		assert.Equal(t, want, [2]string{fm, v}, c)
+	}
+	_, v := cell(d, "B11")
+	assert.Equal(t, "未归属", v)
+	_, v = cell("总览", "P5")
+	assert.Equal(t, "-1", v, "总览：官方仍应补偿")
+}
+
+// 金额极小的行，账单按 4 位小数舍入后「折后 ÷ 原价」会失真，不能当成折扣没生效。
+func TestMMReconGapIgnoresRoundingNoise(t *testing.T) {
+	mk := func(id int64, date, list, disc string) MMLine {
+		return MMLine{ID: id, BizDate: date, KeyID: keyDataeyes, KeyNameRaw: "Dataeyes", Model: "MiniMax-M2.7",
+			List: MustMMDec(list), Disc: MustMMDec(disc), Account: MMAccountOS, Currency: "USD"}
+	}
+	r := MMComputeRecon(MMReconInput{
+		PeriodStart: "2026-07-01", PeriodEnd: "2026-07-31",
+		Lines: []MMLine{
+			mk(1, "2026-07-07", "0.0018", "0.0010"), // 0.0009 舍入成 0.0010，比率看着是 0.56，差额只有 0.0001
+			mk(2, "2026-07-08", "0.0037", "0.0037"), // 真的按原价收了
+		},
+		KeyOwner: map[string]int64{}, OwnerNames: map[int64]string{}, KeyNames: map[string]string{}, ModelSeries: map[string]string{},
+		Rules: NewMMRuleSet([]MMRule{rule(1, MMOwnerOfficial, 0, MMScopeModel, "MiniMax-M2.7", "0.5", "2026-01-01", "")}),
+	})
+	require.Len(t, r.Accounts[0].Gaps, 1)
+	g := r.Accounts[0].Gaps[0]
+	assert.Equal(t, 1, g.Rows)
+	assert.Equal(t, "0.0037", g.List.Fixed(4))
+	assert.Equal(t, "2026-07-08", g.First)
+}
+
 func TestMMRuleConflictDetection(t *testing.T) {
 	existing := []MMRule{rule(1, MMOwnerCustomer, 7, MMScopeModel, "m1", "0.8", "2026-11-01", "2026-11-24")}
 	// 相邻不重叠

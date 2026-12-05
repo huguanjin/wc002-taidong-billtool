@@ -114,6 +114,8 @@ type mmBillStyles struct {
 	tLabel, tInt, tMoney, tRate, tFx int
 	// 明细数据行（9 号字）
 	dText, dCenter, dQty, dQtyFrac, dMoney, dDisc, dFx int
+	// 盈亏核算（内部表）用：百分比、亏损标红
+	sPct, tPct, dPct, sBad int
 }
 
 func mmNewBillStyles(f *excelize.File) (*mmBillStyles, error) {
@@ -180,6 +182,11 @@ func mmNewBillStyles(f *excelize.File) (*mmBillStyles, error) {
 		dMoney:   mk(9, false, "", "", "", money, false, true),
 		dDisc:    mk(9, false, "", "", "center", "0.00##", false, true),
 		dFx:      mk(9, false, "", "", "center", fxFmt, false, true),
+
+		sPct: mk(10, false, "", "", "center", "0.00%", false, true),
+		tPct: mk(10, true, "", total, "center", "0.00%", false, true),
+		dPct: mk(9, false, "", "", "center", "0.00%", false, true),
+		sBad: mk(10, true, "C00000", "", "center", "", false, true),
 	}
 	return s, firstErr
 }
