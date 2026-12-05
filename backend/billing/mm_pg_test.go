@@ -862,3 +862,65 @@ func TestPGMMSchemaMigratesLegacyAcctAdjustKey(t *testing.T) {
 	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_bill_line WHERE key_id IS NULL AND flag = 'acct_adjust' AND list_amount = -15`))
 	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_audit_log WHERE action = 'migrate.acct_adjust'`))
 }
+
+// 旧版把总览页另一张表的金额存成了 overview_total：升级后启动时用原件重读并更正；文件里总览本来就对不上的不动。
+func TestPGMMRepairOverviewTotalsFromUploadedFile(t *testing.T) {
+	cfg := testPG(t)
+	require.NoError(t, EnsureMMSchema(cfg))
+	dir := t.TempDir()
+	imp := func(data []byte, name string) (*MMParsedFile, *MMImportResult) {
+		pf, err := ParseMMBill(data, name)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, pf.FileHash+".xlsx"), data, 0o644))
+		res, err := MMImportSheet(cfg, pf, MMImportOptions{Account: MMAccountCN, Actor: "t"})
+		require.NoError(t, err)
+		return pf, res
+	}
+	_, good := imp(buildMMBillWithOverview(t, 250), "10月.xlsx")
+	db := openPG(t, cfg)
+	// 模拟旧版存下的错值（「已发后成本」）。
+	_, err := db.Exec(`UPDATE mm_bill_import SET overview_total = 199.5 WHERE id = $1`, good.ImportID)
+	require.NoError(t, err)
+	// 另一个账期：文件自己的总览就写错了（260 ≠ 明细 250），不是读错。
+	pf2, err := ParseMMBill(buildMMBillWithOverview(t, 260), "x.xlsx")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, pf2.FileHash+".xlsx"), buildMMBillWithOverview(t, 260), 0o644))
+	bad, err := MMImportSheet(cfg, pf2, MMImportOptions{Account: MMAccountCN, PeriodStart: "2026-09-01", PeriodEnd: "2026-09-30", Actor: "t"})
+	require.NoError(t, err)
+	// 原件已不在服务器上的批次：不动。
+	_, err = db.Exec(`INSERT INTO mm_bill_import (file_hash, account, currency, period, period_start, period_end, row_count, list_total, overview_total)
+		VALUES ('gone','cn','CNY','2026-08-01~2026-08-31','2026-08-01','2026-08-31',1,10,7)`)
+	require.NoError(t, err)
+
+	n, err := RepairMMOverviewTotals(cfg, dir)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	read := func(where string, args ...interface{}) string {
+		var v string
+		require.NoError(t, db.QueryRow(`SELECT overview_total::text FROM mm_bill_import WHERE `+where, args...).Scan(&v))
+		return MustMMDec(v).Fixed(4)
+	}
+	assert.Equal(t, "250.0000", read("id = $1", good.ImportID), "按原件更正")
+	assert.Equal(t, "260.0000", read("id = $1", bad.ImportID), "文件里就是这个数，不改")
+	assert.Equal(t, "7.0000", read("file_hash = 'gone'"))
+	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_audit_log WHERE action = 'import.repair_overview'`))
+
+	n, err = RepairMMOverviewTotals(cfg, dir)
+	require.NoError(t, err)
+	assert.Equal(t, 0, n, "幂等")
+
+	// 更正后出账不再报总览不一致。（先删掉上面那个为了测试硬塞进 9 月账期的批次：它的明细日期其实在 10 月。）
+	require.NoError(t, DeleteMMImport(cfg, bad.ImportID, "t"))
+	cust, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "数眼"}, "t")
+	require.NoError(t, err)
+	_, err = BindMMKeys(cfg, cust.ID, []string{"2065349946021781603", "2067165316965737074"}, "t")
+	require.NoError(t, err)
+	_, err = SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: cust.ID, Scope: MMScopeDefault, Discount: "0.8"}, "t")
+	require.NoError(t, err)
+	pv, err := PreviewMMBill(cfg, cust.ID, "2026-10-01", "2026-10-31", false)
+	require.NoError(t, err)
+	assert.True(t, checkByCode(pv, "amount").Passed)
+	assert.True(t, checkByCode(pv, "overview").Passed)
+	assert.True(t, pv.CanIssue)
+	assert.Empty(t, pv.NeedConfirm)
+}

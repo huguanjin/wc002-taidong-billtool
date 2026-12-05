@@ -543,6 +543,53 @@ func TestMMReconGapIgnoresRoundingNoise(t *testing.T) {
 	assert.Equal(t, "2026-07-08", g.First)
 }
 
+// 官方文件的「总览」页与它自己的明细对不上：客户账单按明细逐行算，不受影响，确认后可以出账，不阻断。
+// 真正要阻断的是库里的明细与导入时不一致（丢行 / 重复）。
+func TestMMBillOverviewMismatchNeedsConfirmNotBlock(t *testing.T) {
+	fx := synthFixture()
+	in := fx.input(shuyanRules())
+	in.Customer = MMCustomer{ID: 1, Name: "数眼"}
+	base, err := MMComputeBill(in)
+	require.NoError(t, err)
+	require.True(t, base.CanIssue)
+	assert.True(t, checkByCode(base, "overview").Passed, "没有总览值时不提示")
+
+	wrong := MustMMDec("83404.2673")
+	imports := append([]MMImportMeta{}, in.Imports...)
+	for i := range imports {
+		imports[i].ListTotal = fx.totals[imports[i].Account]
+		if imports[i].Account == MMAccountCN {
+			imports[i].OverviewTotal = &wrong
+		}
+	}
+	in.Imports = imports
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+	assert.True(t, checkByCode(p, "amount").Passed, "明细本身没问题")
+	c := checkByCode(p, "overview")
+	assert.False(t, c.Passed)
+	assert.Equal(t, "confirm", c.Level)
+	require.Len(t, c.Items, 1)
+	assert.Contains(t, c.Items[0], "总览页结算原价 83404.2673")
+	assert.True(t, p.CanIssue, "不阻断")
+	assert.Contains(t, p.NeedConfirm, "overview")
+	assert.Equal(t, accountOf(base, MMAccountCN).SettleTotal.Fixed(6), accountOf(p, MMAccountCN).SettleTotal.Fixed(6), "客户账单金额不受总览影响")
+
+	// 总览在容差内：通过。
+	near := fx.totals[MMAccountCN].Add(MustMMDec("0.01"))
+	in.Imports[0].OverviewTotal = &near
+	p, err = MMComputeBill(in)
+	require.NoError(t, err)
+	assert.True(t, checkByCode(p, "overview").Passed)
+
+	// 只在海外账户有消费的客户，不该被要求确认国内批次的总览。
+	in.Imports[0].OverviewTotal = &wrong
+	in.KeyOwner = map[string]int64{keyDataeyes11: 1}
+	p, err = MMComputeBill(in)
+	require.NoError(t, err)
+	assert.True(t, checkByCode(p, "overview").Passed)
+}
+
 func TestMMRuleConflictDetection(t *testing.T) {
 	existing := []MMRule{rule(1, MMOwnerCustomer, 7, MMScopeModel, "m1", "0.8", "2026-11-01", "2026-11-24")}
 	// 相邻不重叠

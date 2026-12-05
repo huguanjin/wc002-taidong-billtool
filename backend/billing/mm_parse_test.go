@@ -234,4 +234,68 @@ func TestParseMMBillOctoberSample(t *testing.T) {
 	assert.Equal(t, "2026-10-01", pf.Sheets[0].PeriodStart)
 	assert.Equal(t, "2026-10-31", pf.Sheets[0].PeriodEnd)
 	assert.Nil(t, pf.Sheets[0].Rows[0].ManualCust)
+	// 10 月的总览页下面多了一张「原账券后 / 已发后成本」表，不能把它的金额读成结算原价。
+	for _, sh := range pf.Sheets {
+		require.NotNil(t, sh.OverviewTotal, sh.SheetName)
+		assert.Equal(t, sh.ListTotal.Fixed(4), sh.OverviewTotal.Fixed(4), sh.SheetName)
+		assert.Empty(t, sh.Warnings, sh.SheetName)
+	}
+	assert.Equal(t, "103234.1109", pf.Sheets[0].ListTotal.Fixed(4))
+	assert.Equal(t, "2839.1382", pf.Sheets[1].ListTotal.Fixed(4))
+}
+
+// buildMMBillWithOverview 带「总览」页的账单：汇总表下面还有一张首列同为「账户」的别的表。
+// overviewList 是总览页上写的国内结算原价（明细实际合计是 250）。
+func buildMMBillWithOverview(t *testing.T, overviewList interface{}) []byte {
+	t.Helper()
+	f := excelize.NewFile()
+	defer f.Close()
+	write := func(sheet string, rows [][]interface{}) {
+		_, err := f.NewSheet(sheet)
+		require.NoError(t, err)
+		for i, r := range rows {
+			cell, _ := excelize.CoordinatesToCellName(1, i+1)
+			require.NoError(t, f.SetSheetRow(sheet, cell, &r))
+		}
+	}
+	write("总览", [][]interface{}{
+		{nil, "账期：2026-10-01 至 2026-10-31。"},
+		{nil, "账户", "GID", "币种", "结算原价", "折后金额", "已抵扣代金券", "分Key券后合计", "Key 数", "账单明细行数"},
+		{nil, "国内", "GID:1", "CNY", overviewList, 217, 0, 217, 2, 3},
+		{},
+		{nil, "口径说明"},
+		{nil, "账户", "10月原账券后", "已发补差归属10月", "已发后成本", "待审批补差归属10月", "全部通过后预计成本", "币种"},
+		{nil, "国内", 217, 0, 199.5, 10, 189.5, "CNY"},
+	})
+	write("国内日模型明细", [][]interface{}{
+		{"日期", "Key ID", "Key 名称", "接口 method", "模型 model", "结算原价", "折后金额"},
+		{"2026-10-01", "ID:2065349946021781603", "wcnb", "chatcompletion-v2", "MiniMax-M3-512k", "100", "100"},
+		{"2026-10-02", "ID:2065349946021781603", "wcnb", "chatcompletion-v2", "MiniMax-M3-512k", "100", "78"},
+		{"2026-10-03", "ID:2067165316965737074", "Dataeyes", "chatcompletion-v2", "MiniMax-M3-512k", "50", "39"},
+	})
+	_ = f.DeleteSheet("Sheet1")
+	buf, err := f.WriteToBuffer()
+	require.NoError(t, err)
+	return buf.Bytes()
+}
+
+// 总览页的第二张表首列也是「账户」、也有「国内」行：不能沿用汇总表的列位置去读它
+// （否则「已发后成本」199.5 会被当成结算原价，出账时报金额不守恒）。
+func TestParseMMBillOverviewIgnoresOtherTablesOnTheSheet(t *testing.T) {
+	pf, err := ParseMMBill(buildMMBillWithOverview(t, 250), "x.xlsx")
+	require.NoError(t, err)
+	sh := pf.Sheets[0]
+	require.NotNil(t, sh.OverviewTotal)
+	assert.Equal(t, "250.0000", sh.OverviewTotal.Fixed(4), "只认带「结算原价」列的那张汇总表")
+	assert.Equal(t, 2, sh.OverviewKeys)
+	assert.Equal(t, "250.0000", sh.ListTotal.Fixed(4))
+	assert.Empty(t, sh.Warnings)
+	assert.Equal(t, "2026-10-01", sh.PeriodStart)
+
+	// 总览与明细真的对不上时，导入照常，只给出警告。
+	pf, err = ParseMMBill(buildMMBillWithOverview(t, 260), "x.xlsx")
+	require.NoError(t, err)
+	assert.Equal(t, "260.0000", pf.Sheets[0].OverviewTotal.Fixed(4))
+	require.Len(t, pf.Sheets[0].Warnings, 1)
+	assert.Contains(t, pf.Sheets[0].Warnings[0], "不一致")
 }

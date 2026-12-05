@@ -313,7 +313,7 @@ type MMBillInput struct {
 	Rules        *MMRuleSet
 	Imports      []MMImportMeta
 	DBRowCount   int              // 数据库对账期内明细行数的独立计数
-	DBListTotals map[string]MMDec // 数据库对各账户账期内结算原价的独立汇总（按「覆盖整批用批次总览，部分覆盖用 SQL 汇总」）
+	DBListTotals map[string]MMDec // 各账户账期内结算原价的独立汇总（整批在账期内用导入时记下的明细合计，部分覆盖用 SQL 汇总）
 	// 与账期重叠、但区间不同的已出账单（提示用）。
 	OverlappingBills []string
 	PriorVersion     int // 同客户同账期已有的最高版本，0 表示首次出账
@@ -512,12 +512,28 @@ func MMComputeBill(in MMBillInput) (*MMBillPreview, error) {
 			continue
 		}
 		if diff := allList[a].Sub(exp).Abs(); diff.Cmp(tol) > 0 {
-			amountItems = append(amountItems, fmt.Sprintf("%s：明细行合计 %s ≠ 账单总览结算原价 %s（差 %s）",
+			amountItems = append(amountItems, fmt.Sprintf("%s：当前明细行合计 %s ≠ 导入时的明细合计 %s（差 %s）",
 				MMAccountLabel(a), allList[a].Fixed(4), exp.Fixed(4), diff.Fixed(4)))
 		}
 	}
-	add(MMCheck{Code: "amount", Title: "金额守恒（Σ行结算原价 = 账单总览结算原价，容差 0.01）", Level: "block", Passed: len(amountItems) == 0,
-		Message: map[bool]string{true: "各账户明细行合计与账单总览一致", false: "明细行合计与账单总览不一致，可能有行丢失或重复"}[len(amountItems) == 0], Items: amountItems})
+	add(MMCheck{Code: "amount", Title: "金额守恒（Σ行结算原价 = 导入时的明细合计，容差 0.01）", Level: "block", Passed: len(amountItems) == 0,
+		Message: map[bool]string{true: "各账户明细行合计与导入时一致，没有丢行或重复", false: "明细行合计与导入时不一致，库里的明细可能有行丢失或重复，请重新导入该账期"}[len(amountItems) == 0], Items: amountItems})
+
+	// 2.1 与官方「总览」页的结算原价比对：对不上只需确认，不阻断。
+	// 客户账单是按明细逐行算的，总览页只是官方自己的汇总；它对不上说明官方文件的总览与明细不一致（或总览版式变了），不该卡住出账。
+	var overviewItems []string
+	for _, m := range in.Imports {
+		if _, mine := mineAccounts[m.Account]; !mine || m.OverviewTotal == nil {
+			continue
+		}
+		if diff := m.ListTotal.Sub(*m.OverviewTotal).Abs(); diff.Cmp(tol) > 0 {
+			overviewItems = append(overviewItems, fmt.Sprintf("%s 批次 #%d（%s ~ %s）：明细行合计 %s，总览页结算原价 %s（差 %s）",
+				MMAccountLabel(m.Account), m.ID, m.PeriodStart, m.PeriodEnd, m.ListTotal.Fixed(4), m.OverviewTotal.Fixed(4), diff.Fixed(4)))
+		}
+	}
+	add(MMCheck{Code: "overview", Title: "明细合计与官方账单「总览」页一致", Level: "confirm", Passed: len(overviewItems) == 0,
+		Message: map[bool]string{true: "与总览页的结算原价一致（或文件里没有总览页）",
+			false: "明细行合计与官方账单「总览」页的结算原价对不上。客户账单按明细逐行计算，不受影响；请核对官方文件后确认放行"}[len(overviewItems) == 0], Items: overviewItems})
 
 	// 3. 导入批次账期重叠（会重复记账）
 	var overlapItems []string

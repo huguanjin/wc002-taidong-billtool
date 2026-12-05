@@ -3,9 +3,12 @@ package billing
 import (
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/xuri/excelize/v2"
 )
 
 // 官方账单导入：写入导入批次与明细，并顺带提取 Key / 模型主数据。
@@ -594,4 +597,83 @@ func DeleteMMImport(cfg PGConfig, id int64, actor string) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// RepairMMOverviewTotals 修正导入批次里存错的「总览结算原价」。
+//
+// 旧版解析器会把总览页下方另一张表（返券归属：首列也是账户，也有国内 / 海外两行）里的金额读成结算原价，
+// 存进 overview_total，出账时就报「金额不守恒」。这里只看总览值与明细合计对不上的批次：
+// 用现在的解析器重读上传的原件，读到的值不同就更正并记审计；原件不在或读不出来的不动。幂等。
+func RepairMMOverviewTotals(cfg PGConfig, uploadDir string) (int, error) {
+	db, err := mmOpen(cfg)
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	rows, err := db.Query(`SELECT id, file_hash, account, overview_total::text FROM mm_bill_import
+		WHERE overview_total IS NOT NULL AND abs(overview_total - list_total) > 0.01 ORDER BY id`)
+	if err != nil {
+		return 0, fmt.Errorf("检查导入批次的总览金额失败: %w", err)
+	}
+	type item struct {
+		id            int64
+		hash, account string
+		old           MMDec
+	}
+	var items []item
+	for rows.Next() {
+		var it item
+		var old string
+		if err := rows.Scan(&it.id, &it.hash, &it.account, &old); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		it.old = MustMMDec(old)
+		items = append(items, it)
+	}
+	rows.Close()
+
+	fixed := 0
+	overviews := map[string]map[string]mmOverviewInfo{}
+	for _, it := range items {
+		ov, ok := overviews[it.hash]
+		if !ok {
+			f, err := excelize.OpenFile(filepath.Join(uploadDir, it.hash+".xlsx"))
+			if err != nil {
+				overviews[it.hash] = nil
+				continue
+			}
+			ov = mmReadOverview(f, excelize.Options{RawCellValue: true})
+			f.Close()
+			overviews[it.hash] = ov
+		}
+		if ov == nil {
+			continue
+		}
+		var now interface{}
+		if t := ov[it.account].total; t != nil {
+			if t.Round(6).Equal(it.old.Round(6)) {
+				continue // 文件里的总览确实就是这个数：是官方文件自己对不上，不是读错
+			}
+			now = t.Fixed(6)
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			return fixed, err
+		}
+		if _, err := tx.Exec(`UPDATE mm_bill_import SET overview_total = $2 WHERE id = $1`, it.id, now); err != nil {
+			tx.Rollback()
+			return fixed, fmt.Errorf("更正总览金额失败: %w", err)
+		}
+		if err := mmAudit(tx, "system", "import.repair_overview", fmt.Sprintf("import#%d", it.id),
+			map[string]interface{}{"overviewTotal": it.old.Fixed(6)}, map[string]interface{}{"overviewTotal": now}); err != nil {
+			tx.Rollback()
+			return fixed, err
+		}
+		if err := tx.Commit(); err != nil {
+			return fixed, err
+		}
+		fixed++
+	}
+	return fixed, nil
 }

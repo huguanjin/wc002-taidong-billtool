@@ -394,8 +394,15 @@ func mmReadOverview(f *excelize.File, raw excelize.Options) map[string]mmOvervie
 					cols["keys"] = i
 				}
 			}
-			if _, ok := cols["acc"]; ok && len(cols) >= 2 {
-				overviewCols = cols
+			if _, ok := cols["acc"]; ok {
+				// 「账户」打头的是一张表的表头。只有带「结算原价」列的才是账单汇总表；
+				// 总览页下面可能还有别的表（如「10月原账券后 / 已发后成本…」的返券归属表），首列同样是账户、
+				// 同样有「国内 / 海外」两行——绝不能沿用上一张表的列位置去读它，否则会把别的金额当成结算原价。
+				if _, hasList := cols["list"]; hasList {
+					overviewCols = cols
+				} else {
+					overviewCols = nil
+				}
 				continue
 			}
 			if overviewCols == nil {
@@ -412,6 +419,9 @@ func mmReadOverview(f *excelize.File, raw excelize.Options) map[string]mmOvervie
 				acc = MMAccountOS
 			default:
 				continue
+			}
+			if _, seen := out[acc]; seen {
+				continue // 每个账户只认第一次出现的那一行
 			}
 			info := mmOverviewInfo{}
 			if i, ok := overviewCols["list"]; ok && i < len(row) {

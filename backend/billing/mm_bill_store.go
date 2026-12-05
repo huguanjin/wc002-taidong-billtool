@@ -90,11 +90,9 @@ func loadMMBillInput(q mmQ, customerID int64, start, end string, includeZero boo
 	for _, m := range in.Imports {
 		var exp MMDec
 		if m.PeriodStart >= start && m.PeriodEnd <= end {
-			// 批次整个落在账期内：用批次的账单总览结算原价（没有就用导入时的行合计）。
+			// 批次整个落在账期内：用导入时记下的明细行合计。
+			// （与官方「总览」页的比对是另一项校验：那是官方文件自己对不对得上的问题，不影响按明细出的客户账单。）
 			exp = m.ListTotal
-			if m.OverviewTotal != nil {
-				exp = *m.OverviewTotal
-			}
 		} else {
 			var s string
 			if err := q.QueryRow(`SELECT COALESCE(SUM(list_amount),0)::text FROM mm_bill_line WHERE import_id=$1 AND biz_date BETWEEN $2 AND $3`,

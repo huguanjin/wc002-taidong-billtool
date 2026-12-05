@@ -95,6 +95,10 @@ func main() {
 		}
 		if err := billing.EnsureMMSchema(*pgConfig); err != nil {
 			log.Printf("警告: 初始化 MiniMax 账单表失败，MiniMax 账单功能可能不可用: %v", err)
+		} else if n, err := billing.RepairMMOverviewTotals(*pgConfig, mmUploadDir()); err != nil {
+			log.Printf("警告: 更正 MiniMax 导入批次的总览金额失败: %v", err)
+		} else if n > 0 {
+			log.Printf("已更正 %d 个 MiniMax 导入批次的总览结算原价（旧版把总览页的另一张表读成了结算原价）", n)
 		}
 	}
 
