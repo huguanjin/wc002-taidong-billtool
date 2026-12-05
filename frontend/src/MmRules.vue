@@ -2,6 +2,8 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import './mm.css'
 import { groupDigits, mmApi, mmPost, mmQuery, prevMonth } from './mmApi'
+import { copyText } from './clipboard'
+import { buildCustomerDiscountText, buildOfficialDiscountText } from './mmDiscountText'
 
 // 折扣维护。官方（达夫总）折扣与客户折扣共用这一个组件，靠 ownerType 区分：
 //   official → 官方折扣：只能按模型 / 系列；
@@ -261,6 +263,57 @@ async function deleteRule(r) {
   }
 }
 
+// ---------- 复制折扣说明（官方 / 客户） ----------
+const showCopy = ref(false)
+const copyIncludeExpired = ref(true)
+// 客户折扣说明里，官方折扣与折扣差是内部口径，默认不写进去，勾选才显示。
+const copyShowOfficial = ref(false)
+const copyShowSpread = ref(false)
+const copyBody = ref('')
+const copyFeedback = ref('')
+const copyTextarea = ref(null)
+
+function todayText() {
+  const d = new Date()
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+function rebuildCopyText() {
+  copyFeedback.value = ''
+  const opts = {
+    asOf: todayText(),
+    includeExpired: copyIncludeExpired.value,
+    seriesOrder: seriesList.value.map((s) => s.code),
+  }
+  if (!isCustomer.value) {
+    copyBody.value = buildOfficialDiscountText(rules.value, opts)
+    return
+  }
+  const cust = customers.value.find((c) => c.id === customerId.value)
+  copyBody.value = buildCustomerDiscountText(rules.value, {
+    ...opts,
+    customerName: cust ? cust.name : '',
+    showOfficial: copyShowOfficial.value,
+    showSpread: copyShowSpread.value,
+  })
+}
+function openCopy() {
+  copyIncludeExpired.value = true // 默认列出已过期的，需要时取消勾选
+  copyShowOfficial.value = false
+  copyShowSpread.value = false
+  rebuildCopyText()
+  showCopy.value = true
+}
+async function doCopy() {
+  const r = await copyText(copyBody.value)
+  if (r === 'ok') {
+    copyFeedback.value = '已复制'
+    return
+  }
+  if (copyTextarea.value) copyTextarea.value.select()
+  copyFeedback.value = '复制失败，文字已选中，请按 Ctrl+C'
+}
+
 // ---------- 按系列批量 ----------
 const showBatch = ref(false)
 const batch = ref({ seriesCode: '', discount: '', startDate: '', endDate: '', note: '' })
@@ -473,6 +526,7 @@ defineExpose({ loadRules })
       <div class="mm-toolbar">
         <button type="button" class="mm-btn-primary" :disabled="isCustomer && !customerId" @click="openCreate">+ 新增规则</button>
         <button type="button" class="mm-btn" :disabled="isCustomer && !customerId" @click="openBatch">按系列批量设置</button>
+        <button type="button" class="mm-btn" :disabled="rules.length === 0 || (isCustomer && !customerId)" @click="openCopy">复制折扣说明</button>
         <label>
           复制
           <input v-model="copyMonth" type="month" class="mm-input" />
@@ -702,6 +756,39 @@ defineExpose({ loadRules })
         </div>
       </div>
     </div>
+    <div class="mm-mask" v-if="showCopy">
+      <div class="mm-modal wide" role="dialog" aria-modal="true">
+        <div class="mm-modal-head">
+          <h3>{{ isCustomer ? '复制客户折扣说明' : '复制官方折扣说明' }}</h3>
+          <button type="button" class="mm-modal-close" @click="showCopy = false" aria-label="关闭">×</button>
+        </div>
+        <div class="mm-modal-body">
+          <p class="mm-hint">按当前折扣规则生成的说明文字，可以直接复制，也可以先在下面修改。</p>
+          <div class="mm-toolbar" style="margin-bottom: 0">
+            <label>
+              <input v-model="copyIncludeExpired" type="checkbox" @change="rebuildCopyText" />
+              同时列出已过期的规则
+            </label>
+            <label v-if="isCustomer">
+              <input v-model="copyShowOfficial" type="checkbox" @change="rebuildCopyText" />
+              显示官方折扣
+            </label>
+            <label v-if="isCustomer">
+              <input v-model="copyShowSpread" type="checkbox" @change="rebuildCopyText" />
+              显示折扣差（客户 − 官方）
+            </label>
+          </div>
+          <p class="mm-hint" v-if="isCustomer">官方折扣和折扣差是内部口径，发给客户时请不要勾选。</p>
+          <textarea ref="copyTextarea" v-model="copyBody" class="mm-textarea" rows="16" style="margin-top: 8px; line-height: 1.6"></textarea>
+        </div>
+        <div class="mm-modal-foot">
+          <span class="mm-ok" v-if="copyFeedback" style="margin-right: auto">{{ copyFeedback }}</span>
+          <button type="button" class="mm-btn" @click="showCopy = false">关闭</button>
+          <button type="button" class="mm-btn-primary" @click="doCopy">复制</button>
+        </div>
+      </div>
+    </div>
+
     <div class="mm-mask" v-if="showBatch">
       <div class="mm-modal" role="dialog" aria-modal="true">
         <div class="mm-modal-head">

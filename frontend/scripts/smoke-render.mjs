@@ -480,8 +480,96 @@ await scenario('MiniMax 折扣维护：新建子规则表单不选类型、不�
   has: ['新建子规则', '所属规则', '系列「Hailuo」，长期折扣 0.2300'],
   hasNot: ['规则类型', '可多选'],
 })
-await scenario('MiniMax 折扣维护：新增规则表单没有类型选择', MmRules, { rules: [], showForm: true }, {
-  has: ['新增规则', '范围', '留空 = 一直有效'],
+const mmText = await vite.ssrLoadModule('/src/mmDiscountText.js')
+const textRules = [
+  mmRule(1, { target: 'H3', discount: '0.8000', startDate: '2026-01-01' }),
+  mmRule(2, { target: 'H3', kind: 'override', discount: '0.0000', startDate: '2026-08-12', endDate: '2026-08-16', note: '官方免费体验' }),
+  mmRule(3, { target: 'H3-Lite', discount: '0.6000' }),
+  mmRule(4, { target: 'H3-Lite', kind: 'override', discount: '0.0000', startDate: '2026-08-12', endDate: '2026-08-16', note: '官方免费体验' }),
+  mmRule(5, { target: 'M3', discount: '0.7800' }),
+  mmRule(6, { target: 'tts语音系列', discount: '0.3500' }),
+  mmRule(7, { target: 'M2.7', discount: '0.0500' }),
+  mmRule(8, { target: 'M3', kind: 'override', discount: '0.5000', startDate: '2026-12-20', endDate: '2026-12-25' }),
+  mmRule(9, { scope: 'model', target: 'speech-2.8-hd', discount: '1.0000' }),
+  mmRule(10, { target: 'H3', startDate: '2025-01-01', endDate: '2025-12-31', discount: '0.9000' }),
+  mmRule(11, { scope: 'default', target: '', discount: '0.5000' }),
+]
+const textOpts = { asOf: '2026-12-05', seriesOrder: ['M3', 'M2.7', 'H3', 'H3-Lite', 'tts语音系列'] }
+const eq = (label, got, want) => (got === want ? pass(label) : fail(`${label}：\n--- 实际\n${got}\n--- 期望\n${want}`))
+eq('折扣说明：折的换算不经过浮点', ['0.7800', '0.0500', '0.3500', '0.8', '1.0000', '0.0000', '0.123'].map(mmText.zheText).join(','), '7.8折,0.5折,3.5折,8折,原价,免费,1.23折')
+eq('折扣说明：默认只列当前与未生效的，同一段免费体验合并；已过期与客户默认规则不列', mmText.buildOfficialDiscountText(textRules, textOpts), [
+  'MiniMax 官方折扣（截至 2026-12-05）',
+  '折扣为价格系数：0.8 即 8 折，0 为免费，1 为原价；临时优惠在其生效日期内优先于常规折扣。',
+  '',
+  '【按系列】',
+  'M3：0.78（7.8折）',
+  'M2.7：0.05（0.5折）',
+  'H3：0.8（8折）（2026-01-01 起）',
+  'H3-Lite：0.6（6折）',
+  'tts语音系列：0.35（3.5折）',
+  '',
+  '【按模型】',
+  'speech-2.8-hd：1（原价）',
+  '',
+  '【临时优惠】',
+  '系列 M3：2026-12-20 ~ 2026-12-25，折扣 0.5（5折）【未生效】',
+].join('\n'))
+eq('折扣说明：勾选「包含已过期」后列出过期的常规折扣与临时优惠', mmText.buildOfficialDiscountText(textRules, { ...textOpts, includeExpired: true }), [
+  'MiniMax 官方折扣（截至 2026-12-05）',
+  '折扣为价格系数：0.8 即 8 折，0 为免费，1 为原价；临时优惠在其生效日期内优先于常规折扣。',
+  '',
+  '【按系列】',
+  'M3：0.78（7.8折）',
+  'M2.7：0.05（0.5折）',
+  'H3：0.9（9折）（2025-01-01 ~ 2025-12-31，已过期）',
+  'H3：0.8（8折）（2026-01-01 起）',
+  'H3-Lite：0.6（6折）',
+  'tts语音系列：0.35（3.5折）',
+  '',
+  '【按模型】',
+  'speech-2.8-hd：1（原价）',
+  '',
+  '【临时优惠】',
+  '系列 H3、H3-Lite：2026-08-12 ~ 2026-08-16，折扣 0（免费）（官方免费体验）【已过期】',
+  '系列 M3：2026-12-20 ~ 2026-12-25，折扣 0.5（5折）【未生效】',
+].join('\n'))
+eq('折扣说明：没有规则', mmText.buildOfficialDiscountText([], textOpts), 'MiniMax 官方折扣（截至 2026-12-05）\n折扣为价格系数：0.8 即 8 折，0 为免费，1 为原价；临时优惠在其生效日期内优先于常规折扣。\n\n暂无折扣规则。')
+const custRule = (id, over = {}) => mmRule(id, { ownerType: 'customer', customerId: 1, officialDiscount: '', spread: '', ...over })
+const custRules = [
+  custRule(1, { scope: 'default', target: '', discount: '0.8000' }),
+  custRule(2, { target: 'H3', discount: '0.8500', officialDiscount: '0.8000', spread: '0.0500' }),
+  custRule(3, { target: 'M3', discount: '0.8000', officialDiscount: '0.7800', spread: '0.0200' }),
+  custRule(4, { target: 'X', discount: '0.7000' }), // 官方没配置
+  custRule(5, { target: 'H3', kind: 'override', discount: '0.0000', startDate: '2026-08-12', endDate: '2026-08-16', note: '免费体验', officialDiscount: '0.0000', spread: '0.0000' }),
+  custRule(6, { target: 'M3', kind: 'override', discount: '0.5000', startDate: '2026-12-20', endDate: '2026-12-25', officialDiscount: '0.5300', spread: '-0.0300' }),
+]
+const custOpts = { asOf: '2026-12-05', seriesOrder: ['M3', 'H3', 'X'], customerName: '数眼' }
+const INTRO = '折扣为价格系数：0.8 即 8 折，0 为免费，1 为原价；临时优惠在其生效日期内优先于常规折扣。'
+const custPlain = mmText.buildCustomerDiscountText(custRules, custOpts)
+eq('客户折扣说明：默认不含官方折扣与折扣差，含默认折扣，已过期不列', custPlain, [
+  'MiniMax 数眼 客户折扣（截至 2026-12-05）', INTRO, '',
+  '【默认】', '客户默认折扣：0.8（8折）', '',
+  '【按系列】', 'M3：0.8（8折）', 'H3：0.85（8.5折）', 'X：0.7（7折）', '',
+  '【临时优惠】', '系列 M3：2026-12-20 ~ 2026-12-25，折扣 0.5（5折）【未生效】',
+].join('\n'))
+eq('客户折扣说明：默认文字里没有任何「官方」字样', String(custPlain.includes('官方')), 'false')
+eq('客户折扣说明：勾选官方折扣和折扣差', mmText.buildCustomerDiscountText(custRules, { ...custOpts, showOfficial: true, showSpread: true }), [
+  'MiniMax 数眼 客户折扣（截至 2026-12-05）', INTRO, '',
+  '【默认】', '客户默认折扣：0.8（8折）', '',
+  '【按系列】', 'M3：0.8（8折），官方 0.78（7.8折），差 +0.02', 'H3：0.85（8.5折），官方 0.8（8折），差 +0.05', 'X：0.7（7折），官方未配置', '',
+  '【临时优惠】', '系列 M3：2026-12-20 ~ 2026-12-25，折扣 0.5（5折），官方 0.53（5.3折），差 -0.03【未生效】',
+].join('\n'))
+eq('客户折扣说明：只勾选折扣差，含已过期', mmText.buildCustomerDiscountText(custRules, { ...custOpts, includeExpired: true, showSpread: true }), [
+  'MiniMax 数眼 客户折扣（截至 2026-12-05）', INTRO, '',
+  '【默认】', '客户默认折扣：0.8（8折）', '',
+  '【按系列】', 'M3：0.8（8折），差 +0.02', 'H3：0.85（8.5折），差 +0.05', 'X：0.7（7折）', '',
+  '【临时优惠】', '系列 H3：2026-08-12 ~ 2026-08-16，折扣 0（免费），差 0（免费体验）【已过期】', '系列 M3：2026-12-20 ~ 2026-12-25，折扣 0.5（5折），差 -0.03【未生效】',
+].join('\n'))
+await scenario('MiniMax 折扣维护：官方页有「复制折扣说明」按钮', MmRules, { rules: [mmRule(1)] }, { has: ['复制折扣说明'] })
+await scenario('MiniMax 折扣维护：复制弹窗展示说明文字', MmRules, {
+  rules: [mmRule(1)], showCopy: true, copyBody: 'MiniMax 官方折扣（截至 2026-12-05）\nHailuo：0.23（2.3折）',
+}, { has: ['复制官方折扣说明', '同时列出已过期的规则', 'Hailuo：0.23（2.3折）'] })
+await scenario('MiniMax 折扣维护：新增规则表单没有类型选择', MmRules, { rules: [], showForm: true }, {  has: ['新增规则', '范围', '留空 = 一直有效'],
   hasNot: ['规则类型', '所属规则'],
 })
 
