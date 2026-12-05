@@ -485,6 +485,33 @@ await scenario('MiniMax 折扣维护：新增规则表单没有类型选择', Mm
   hasNot: ['规则类型', '所属规则'],
 })
 
+const MmSeries = await loadSfc('MmSeries.vue')
+await scenario('MiniMax 模型系列管理：列表、保留系列不可删、展开模型', MmSeries, {
+  loaded: true,
+  seriesList: [
+    { code: 'M3', name: 'M3', sort: 10, modelCount: 2, ruleCount: 3, builtin: false },
+    { code: '空系列', name: '空系列', sort: 70, modelCount: 0, ruleCount: 0, builtin: false },
+    { code: '未分类', name: '未分类', sort: 999, modelCount: 1, ruleCount: 0, builtin: true },
+  ],
+  models: [
+    { modelName: 'MiniMax-M3-512k', seriesCode: 'M3' },
+    { modelName: 'MiniMax-M3-1m', seriesCode: 'M3' },
+    { modelName: 'asr-1.0', seriesCode: '未分类' },
+  ],
+  expanded: { M3: true },
+}, {
+  has: ['+ 新增系列', 'M3', '空系列', '系统保留', '改排序', 'MiniMax-M3-512k、MiniMax-M3-1m'],
+  regex: [[/(删除[\s\S]*){2}/, '两个普通系列各有一个删除按钮']],
+  notRegex: [[/(>删除<[\s\S]*){3}/, '保留系列「未分类」不该有删除按钮']],
+})
+await scenario('MiniMax 模型系列管理：改名时提示影响范围', MmSeries, {
+  loaded: true,
+  seriesList: [{ code: 'M3', name: 'M3', sort: 10, modelCount: 2, ruleCount: 3, builtin: false }],
+  showForm: true,
+  draft: { code: 'M3', name: 'M3 系列', sort: 10 },
+}, { has: ['编辑系列「M3」', '2 个模型', '3 条折扣规则'] })
+await scenario('MiniMax 模型系列管理：空状态不得抛异常', MmSeries, { loaded: true, seriesList: [], models: [] }, { has: ['还没有系列'] })
+
 console.log('检查二：App.vue 各状态渲染')
 const App = await loadSfc('App.vue')
 

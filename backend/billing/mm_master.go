@@ -14,6 +14,8 @@ type MMSeries struct {
 	Name       string `json:"name"`
 	Sort       int    `json:"sort"`
 	ModelCount int    `json:"modelCount"`
+	RuleCount  int    `json:"ruleCount"` // 按该系列设置的折扣规则数（官方 + 客户）
+	Builtin    bool   `json:"builtin"`   // 系统保留（未分类），不能改名或删除
 }
 
 // MMModel 模型。
@@ -171,16 +173,17 @@ func listMMKeys(db *sql.DB, f MMKeyFilter) ([]MMKey, error) {
 	return out, urows.Err()
 }
 
-// ListMMSeries 系列列表（含各系列下的模型数）。
+// ListMMSeries 系列列表（含各系列下的模型数、按系列设置的折扣规则数）。
 func ListMMSeries(cfg PGConfig) ([]MMSeries, error) {
 	db, err := mmOpen(cfg)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT s.code, s.name, s.sort, COUNT(m.model_name)
-		FROM mm_series s LEFT JOIN mm_model m ON m.series_code = s.code
-		GROUP BY s.code, s.name, s.sort ORDER BY s.sort, s.code`)
+	rows, err := db.Query(`SELECT s.code, s.name, s.sort,
+			(SELECT COUNT(*) FROM mm_model m WHERE m.series_code = s.code),
+			(SELECT COUNT(*) FROM mm_discount_rule r WHERE r.scope = 'series' AND r.target = s.code)
+		FROM mm_series s ORDER BY s.sort, s.code`)
 	if err != nil {
 		return nil, fmt.Errorf("查询系列失败: %w", err)
 	}
@@ -188,22 +191,34 @@ func ListMMSeries(cfg PGConfig) ([]MMSeries, error) {
 	out := []MMSeries{}
 	for rows.Next() {
 		var s MMSeries
-		if err := rows.Scan(&s.Code, &s.Name, &s.Sort, &s.ModelCount); err != nil {
+		if err := rows.Scan(&s.Code, &s.Name, &s.Sort, &s.ModelCount, &s.RuleCount); err != nil {
 			return nil, err
 		}
+		s.Builtin = s.Code == MMSeriesUnclassified
 		out = append(out, s)
 	}
 	return out, rows.Err()
 }
 
-// UpsertMMSeries 新增或改名系列。
-func UpsertMMSeries(cfg PGConfig, s MMSeries, actor string) error {
-	s.Code, s.Name = strings.TrimSpace(s.Code), strings.TrimSpace(s.Name)
-	if s.Code == "" {
-		return fmt.Errorf("系列编码不能为空")
+// 系列的「名称」就是它的标识（code）：模型归类、按系列的折扣规则都按它引用。
+// 所以改名不是只改一个展示字段，而是连同引用它的模型与规则一起改，全部在一个事务里。
+
+func mmSeriesName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return "", fmt.Errorf("系列名称不能为空")
 	}
-	if s.Name == "" {
-		s.Name = s.Code
+	if len([]rune(name)) > 40 {
+		return "", fmt.Errorf("系列名称不能超过 40 个字")
+	}
+	return name, nil
+}
+
+// CreateMMSeries 新增系列；名称已存在时报错（不会悄悄覆盖已有系列的排序）。
+func CreateMMSeries(cfg PGConfig, name string, sort int, actor string) error {
+	name, err := mmSeriesName(name)
+	if err != nil {
+		return err
 	}
 	db, err := mmOpen(cfg)
 	if err != nil {
@@ -215,16 +230,171 @@ func UpsertMMSeries(cfg PGConfig, s MMSeries, actor string) error {
 		return err
 	}
 	defer tx.Rollback()
-	var before interface{}
-	var old MMSeries
-	if err := tx.QueryRow(`SELECT code, name, sort FROM mm_series WHERE code=$1`, s.Code).Scan(&old.Code, &old.Name, &old.Sort); err == nil {
-		before = old
+	res, err := tx.Exec(`INSERT INTO mm_series (code, name, sort) VALUES ($1,$1,$2) ON CONFLICT (code) DO NOTHING`, name, sort)
+	if err != nil {
+		return fmt.Errorf("新增系列失败: %w", err)
 	}
-	if _, err := tx.Exec(`INSERT INTO mm_series (code, name, sort) VALUES ($1,$2,$3)
-		ON CONFLICT (code) DO UPDATE SET name=EXCLUDED.name, sort=EXCLUDED.sort`, s.Code, s.Name, s.Sort); err != nil {
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("系列「%s」已存在", name)
+	}
+	if err := mmAudit(tx, actor, "series.create", "series:"+name, nil, map[string]interface{}{"name": name, "sort": sort}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpdateMMSeries 修改系列的名称与排序。改名时，该系列下的模型、按该系列设置的折扣规则（官方与所有客户）一并改到新名称；
+// 已出账单的快照不动（那是当时的历史事实）。
+func UpdateMMSeries(cfg PGConfig, code, newName string, sort int, actor string) error {
+	code = strings.TrimSpace(code)
+	newName, err := mmSeriesName(newName)
+	if err != nil {
+		return err
+	}
+	if code == MMSeriesUnclassified && newName != code {
+		return fmt.Errorf("「%s」是系统保留的系列，不能改名", MMSeriesUnclassified)
+	}
+	db, err := mmOpen(cfg)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := lockMMRules(tx); err != nil {
+		return err
+	}
+	var oldSort int
+	if err := tx.QueryRow(`SELECT sort FROM mm_series WHERE code=$1 FOR UPDATE`, code).Scan(&oldSort); err != nil {
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("系列「%s」不存在（可能已被删除）", code)
+		}
+		return err
+	}
+	before := map[string]interface{}{"name": code, "sort": oldSort}
+	after := map[string]interface{}{"name": newName, "sort": sort}
+	if newName == code {
+		if _, err := tx.Exec(`UPDATE mm_series SET sort=$2 WHERE code=$1`, code, sort); err != nil {
+			return fmt.Errorf("保存系列失败: %w", err)
+		}
+		if err := mmAudit(tx, actor, "series.update", "series:"+code, before, after); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
+	// 先建新系列，再把引用挪过去，最后删旧的：mm_model 上有指向系列的外键。
+	res, err := tx.Exec(`INSERT INTO mm_series (code, name, sort) VALUES ($1,$1,$2) ON CONFLICT (code) DO NOTHING`, newName, sort)
+	if err != nil {
 		return fmt.Errorf("保存系列失败: %w", err)
 	}
-	if err := mmAudit(tx, actor, "series.upsert", "series:"+s.Code, before, s); err != nil {
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("系列「%s」已存在；如果想合并两个系列，请到「账单信息提取 → 模型归类」把模型挪过去，再删除空的那个", newName)
+	}
+	mres, err := tx.Exec(`UPDATE mm_model SET series_code=$2, updated_at=now() WHERE series_code=$1`, code, newName)
+	if err != nil {
+		return fmt.Errorf("更新模型的系列失败: %w", err)
+	}
+	rres, err := tx.Exec(`UPDATE mm_discount_rule SET target=$2, updated_at=now(), updated_by=$3 WHERE scope='series' AND target=$1`, code, newName, actor)
+	if err != nil {
+		return fmt.Errorf("更新折扣规则的系列失败: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM mm_series WHERE code=$1`, code); err != nil {
+		return fmt.Errorf("删除旧系列失败: %w", err)
+	}
+	models, _ := mres.RowsAffected()
+	rules, _ := rres.RowsAffected()
+	after["modelsMoved"], after["rulesMoved"] = models, rules
+	if err := mmAudit(tx, actor, "series.rename", "series:"+code, before, after); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MMSeriesInUseError 系列还在被使用，删除需要显式确认。
+type MMSeriesInUseError struct {
+	Name   string
+	Models int
+	Rules  int
+}
+
+func (e *MMSeriesInUseError) Error() string {
+	return fmt.Sprintf("系列「%s」下还有 %d 个模型、%d 条按系列的折扣规则；确认删除后模型会回到「%s」，这些折扣规则会一并删除",
+		e.Name, e.Models, e.Rules, MMSeriesUnclassified)
+}
+
+// DeleteMMSeries 删除系列。系列下还有模型或折扣规则时必须 force：模型回到「未分类」，按该系列设置的折扣规则
+// （官方与所有客户，含子规则）一并删除，每条都留审计。已出账单的快照不受影响。
+func DeleteMMSeries(cfg PGConfig, code string, force bool, actor string) error {
+	code = strings.TrimSpace(code)
+	if code == MMSeriesUnclassified {
+		return fmt.Errorf("「%s」是系统保留的系列，不能删除", MMSeriesUnclassified)
+	}
+	db, err := mmOpen(cfg)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := lockMMRules(tx); err != nil {
+		return err
+	}
+	var sort int
+	if err := tx.QueryRow(`SELECT sort FROM mm_series WHERE code=$1 FOR UPDATE`, code).Scan(&sort); err != nil {
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("系列「%s」不存在（可能已被删除）", code)
+		}
+		return err
+	}
+	var models []string
+	mrows, err := tx.Query(`SELECT model_name FROM mm_model WHERE series_code=$1 ORDER BY model_name`, code)
+	if err != nil {
+		return err
+	}
+	for mrows.Next() {
+		var m string
+		if err := mrows.Scan(&m); err != nil {
+			mrows.Close()
+			return err
+		}
+		models = append(models, m)
+	}
+	mrows.Close()
+	rrows, err := tx.Query(mmRuleSelect+" WHERE scope='series' AND target=$1 ORDER BY id", code)
+	if err != nil {
+		return err
+	}
+	rules, err := scanMMRules(rrows)
+	if err != nil {
+		return err
+	}
+	if (len(models) > 0 || len(rules) > 0) && !force {
+		return &MMSeriesInUseError{Name: code, Models: len(models), Rules: len(rules)}
+	}
+
+	if _, err := tx.Exec(`UPDATE mm_model SET series_code=$2, updated_at=now() WHERE series_code=$1`, code, MMSeriesUnclassified); err != nil {
+		return fmt.Errorf("把模型移回未分类失败: %w", err)
+	}
+	for _, r := range rules {
+		if _, err := tx.Exec(`DELETE FROM mm_discount_rule WHERE id=$1`, r.ID); err != nil {
+			return fmt.Errorf("删除折扣规则失败: %w", err)
+		}
+		if err := mmAudit(tx, actor, "rule.delete", fmt.Sprintf("rule#%d", r.ID), mmRuleAudit(r), nil); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM mm_series WHERE code=$1`, code); err != nil {
+		return fmt.Errorf("删除系列失败: %w", err)
+	}
+	if err := mmAudit(tx, actor, "series.delete", "series:"+code,
+		map[string]interface{}{"name": code, "sort": sort, "models": models, "rulesDeleted": len(rules)}, nil); err != nil {
 		return err
 	}
 	return tx.Commit()

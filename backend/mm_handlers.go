@@ -94,6 +94,8 @@ func registerMMRoutes(mux *http.ServeMux) {
 	reg("/api/mm/models/update", http.MethodPost, mmModelsUpdate)
 	reg("/api/mm/series", http.MethodGet, mmSeriesList)
 	reg("/api/mm/series/save", http.MethodPost, mmSeriesSave)
+	reg("/api/mm/series/update", http.MethodPost, mmSeriesUpdate)
+	reg("/api/mm/series/delete", http.MethodPost, mmSeriesDelete)
 	// 客户管理
 	reg("/api/mm/customers", http.MethodGet, mmCustomers)
 	reg("/api/mm/customers/save", http.MethodPost, mmCustomerSave)
@@ -358,16 +360,65 @@ func mmSeriesList(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) 
 	writeJSON(w, http.StatusOK, map[string]interface{}{"series": series})
 }
 
+// mmSeriesSave 新增系列。名称已存在时报错。
 func mmSeriesSave(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
-	var in billing.MMSeries
+	var in struct {
+		Code string `json:"code"`
+		Name string `json:"name"`
+		Sort int    `json:"sort"`
+	}
 	if !decodeJSONBody(w, r, &in) {
 		return
 	}
-	if err := billing.UpsertMMSeries(cfg, in, mmActor()); err != nil {
+	name := in.Name
+	if strings.TrimSpace(name) == "" {
+		name = in.Code
+	}
+	if err := billing.CreateMMSeries(cfg, name, in.Sort, mmActor()); err != nil {
 		mmFail(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+// mmSeriesUpdate 修改系列名称 / 排序。改名会连同该系列下的模型、按该系列设置的折扣规则一起改。
+func mmSeriesUpdate(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
+	var in struct {
+		Code string `json:"code"` // 当前名称
+		Name string `json:"name"` // 新名称
+		Sort int    `json:"sort"`
+	}
+	if !decodeJSONBody(w, r, &in) {
+		return
+	}
+	if err := billing.UpdateMMSeries(cfg, in.Code, in.Name, in.Sort, mmActor()); err != nil {
+		mmFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+// mmSeriesDelete 删除系列。还有模型或折扣规则时返回 409 与数量，页面确认后带 force 重试。
+func mmSeriesDelete(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
+	var in struct {
+		Code  string `json:"code"`
+		Force bool   `json:"force"`
+	}
+	if !decodeJSONBody(w, r, &in) {
+		return
+	}
+	if err := billing.DeleteMMSeries(cfg, in.Code, in.Force, mmActor()); err != nil {
+		var inUse *billing.MMSeriesInUseError
+		if errors.As(err, &inUse) {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"error": err.Error(), "code": "in_use", "models": inUse.Models, "rules": inUse.Rules,
+			})
+			return
+		}
+		mmFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"deleted": in.Code})
 }
 
 // ---------- 客户管理 ----------

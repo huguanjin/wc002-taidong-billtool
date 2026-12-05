@@ -382,6 +382,96 @@ func TestPGMMSchemaRelaxesOldCustomerCurrencyConstraint(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestPGMMSeriesCreateRenameDelete(t *testing.T) {
+	cfg := testPG(t)
+	require.NoError(t, EnsureMMSchema(cfg))
+	// 造一个模型（不依赖样板账单）。
+	pf := &MMParsedFile{FileName: "x.xlsx", FileHash: "series-test", Sheets: []MMParsedSheet{{
+		Account: "cn", Currency: "CNY", PeriodStart: "2026-11-01", PeriodEnd: "2026-11-30",
+		Rows: []MMRawLine{
+			{SrcRow: 8, BizDate: "2026-11-02", KeyID: "2065349946021781603", KeyName: "k", Method: "t2a-v2", Model: "speech-2.8-hd", List: MustMMDec("1")},
+			{SrcRow: 9, BizDate: "2026-11-02", KeyID: "2065349946021781603", KeyName: "k", Method: "t2a-v2", Model: "speech-2.8-turbo", List: MustMMDec("1")},
+		},
+		ListTotal: MustMMDec("2"), KeyCount: 1, ModelCount: 2}}}
+	_, err := MMImportSheet(cfg, pf, MMImportOptions{Account: "cn", Actor: "t"})
+	require.NoError(t, err)
+
+	// 新增：重名报错，不会覆盖已有系列。
+	require.NoError(t, CreateMMSeries(cfg, " tts语音系列 ", 55, "tester"))
+	assert.ErrorContains(t, CreateMMSeries(cfg, "tts语音系列", 1, "tester"), "已存在")
+	assert.ErrorContains(t, CreateMMSeries(cfg, "  ", 1, "tester"), "不能为空")
+
+	_, err = ClassifyMMModels(cfg, []string{"speech-2.8-hd", "speech-2.8-turbo"}, "tts语音系列", "tester")
+	require.NoError(t, err)
+	cust, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "数眼"}, "tester")
+	require.NoError(t, err)
+	_, err = SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerOfficial, Scope: MMScopeSeries, Target: "tts语音系列", Discount: "0.35"}, "tester")
+	require.NoError(t, err)
+	_, err = SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerOfficial, Scope: MMScopeSeries, Kind: MMKindOverride, Target: "tts语音系列", Discount: "0.3", StartDate: "2026-11-10", EndDate: "2026-11-12"}, "tester")
+	require.NoError(t, err)
+	_, err = SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: cust.ID, Scope: MMScopeSeries, Target: "tts语音系列", Discount: "0.5"}, "tester")
+	require.NoError(t, err)
+	// 同名的「模型级」规则目标不能被系列改名误伤。
+	_, err = SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerOfficial, Scope: MMScopeModel, Target: "speech-2.8-hd", Discount: "0.4"}, "tester")
+	require.NoError(t, err)
+
+	find := func(name string) *MMSeries {
+		list, err := ListMMSeries(cfg)
+		require.NoError(t, err)
+		for i := range list {
+			if list[i].Code == name {
+				return &list[i]
+			}
+		}
+		return nil
+	}
+	s := find("tts语音系列")
+	require.NotNil(t, s)
+	assert.Equal(t, 2, s.ModelCount)
+	assert.Equal(t, 3, s.RuleCount)
+
+	// 改名：模型和按系列的规则跟着走；撞名、保留系列被拒绝。
+	assert.ErrorContains(t, UpdateMMSeries(cfg, "tts语音系列", "语音", 55, "tester"), "已存在")
+	assert.ErrorContains(t, UpdateMMSeries(cfg, MMSeriesUnclassified, "别的", 1, "tester"), "保留")
+	assert.ErrorContains(t, UpdateMMSeries(cfg, "不存在的", "x", 1, "tester"), "不存在")
+	require.NoError(t, UpdateMMSeries(cfg, "tts语音系列", "TTS", 56, "tester"))
+	assert.Nil(t, find("tts语音系列"))
+	s = find("TTS")
+	require.NotNil(t, s)
+	assert.Equal(t, "TTS", s.Name)
+	assert.Equal(t, 56, s.Sort)
+	assert.Equal(t, 2, s.ModelCount)
+	assert.Equal(t, 3, s.RuleCount)
+	assert.Equal(t, 0, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_discount_rule WHERE target='tts语音系列'`))
+	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_discount_rule WHERE scope='model' AND target='speech-2.8-hd'`))
+	// 改名后规则照常命中：只改排序不动名称。
+	require.NoError(t, UpdateMMSeries(cfg, "TTS", "TTS", 57, "tester"))
+	assert.Equal(t, 57, find("TTS").Sort)
+
+	// 删除：在用的系列要显式确认；确认后模型回未分类、按系列的规则（含子规则、客户的）一并删除。
+	err = DeleteMMSeries(cfg, "TTS", false, "tester")
+	var inUse *MMSeriesInUseError
+	require.ErrorAs(t, err, &inUse)
+	assert.Equal(t, 2, inUse.Models)
+	assert.Equal(t, 3, inUse.Rules)
+	assert.NotNil(t, find("TTS"), "没确认就不能删")
+	assert.ErrorContains(t, DeleteMMSeries(cfg, MMSeriesUnclassified, true, "tester"), "保留")
+
+	require.NoError(t, DeleteMMSeries(cfg, "TTS", true, "tester"))
+	assert.Nil(t, find("TTS"))
+	assert.Equal(t, 2, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_model WHERE series_code=$1`, MMSeriesUnclassified))
+	assert.Equal(t, 0, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_discount_rule WHERE scope='series'`))
+	assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_discount_rule`), "模型级规则不受影响")
+	assert.Equal(t, 3, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_audit_log WHERE action='rule.delete'`))
+	for _, a := range []string{"series.create", "series.rename", "series.update", "series.delete"} {
+		assert.Equal(t, 1, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_audit_log WHERE action=$1`, a), a)
+	}
+
+	// 空系列直接删。
+	require.NoError(t, CreateMMSeries(cfg, "临时", 1, "tester"))
+	require.NoError(t, DeleteMMSeries(cfg, "临时", false, "tester"))
+}
+
 func TestPGMMBillingEndToEnd(t *testing.T) {
 	cfg := testPG(t)
 	require.NoError(t, EnsureMMSchema(cfg))

@@ -10,6 +10,7 @@ import KeySources from './KeySources.vue'
 import KeyRecords from './KeyRecords.vue'
 import KeyCategories from './KeyCategories.vue'
 import MmImport from './MmImport.vue'
+import MmSeries from './MmSeries.vue'
 import MmCustomers from './MmCustomers.vue'
 import MmRules from './MmRules.vue'
 import MmBills from './MmBills.vue'
@@ -49,6 +50,7 @@ const menu = [
     label: 'MiniMax 账单',
     items: [
       { page: 'mmImport', label: '账单信息提取' },
+      { page: 'mmSeries', label: '模型系列管理' },
       { page: 'mmCustomers', label: '客户管理' },
       { page: 'mmOfficial', label: '模型折扣维护' },
       { page: 'mmCustDisc', label: '客户折扣管理' },
@@ -1179,6 +1181,10 @@ async function handleSubmit() {
     <!-- MiniMax 账单：账单信息提取、客户管理、折扣维护（官方 / 客户）、客户账单出具 -->
     <MmImport
       v-if="activePage === 'mmImport'"
+      @unauthorized="authenticated = false"
+    />
+    <MmSeries
+      v-if="activePage === 'mmSeries'"
       @unauthorized="authenticated = false"
     />
     <MmCustomers
