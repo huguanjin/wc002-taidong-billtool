@@ -199,7 +199,11 @@ func MMSummarizeAccounts(lines []MMBillLine, settleCurrency string, fx *MMDec, z
 		if s, ok := byAcc[acc]; ok {
 			return s
 		}
-		s := &MMAccountSummary{Account: acc, AccountLabel: MMAccountLabel(acc), Currency: cur, SettleCurrency: settleCurrency,
+		sc := settleCurrency
+		if sc == "" {
+			sc = cur // 客户没指定结算币种：各账户按原币种结算
+		}
+		s := &MMAccountSummary{Account: acc, AccountLabel: MMAccountLabel(acc), Currency: cur, SettleCurrency: sc,
 			ByKey: []MMKeySummary{}, ByModel: []MMModelSummary{}}
 		byAcc[acc] = s
 		keyAgg[acc] = map[string]*MMKeySummary{}
@@ -249,7 +253,7 @@ func MMSummarizeAccounts(lines []MMBillLine, settleCurrency string, fx *MMDec, z
 		s.DiscRate = mmRate(s.SettleTotal, s.ListTotal)
 		s.Margin = s.SettleTotal.Sub(s.CostTotal)
 		s.NegMargin = s.Margin.Sign() < 0
-		if fx != nil && s.Currency != settleCurrency {
+		if fx != nil && settleCurrency != "" && s.Currency != settleCurrency {
 			s.FxRate = fx.Trim(6)
 			s.Converted = s.SettleTotal.Mul(*fx)
 		}
@@ -370,7 +374,7 @@ func MMComputeBill(in MMBillInput) (*MMBillPreview, error) {
 		IncludeZero: in.IncludeZero, NextVersion: in.PriorVersion + 1, Checks: []MMCheck{}, NeedConfirm: []string{}}
 
 	var fx *MMDec
-	if cust.FxRate != "" {
+	if cust.FxRate != "" && cust.Currency != "" {
 		d, err := ParseMMDec(cust.FxRate)
 		if err != nil {
 			return nil, fmt.Errorf("客户汇率不合法: %w", err)
@@ -520,7 +524,7 @@ func MMComputeBill(in MMBillInput) (*MMBillPreview, error) {
 	// 4. 币种与汇率
 	var fxItems []string
 	for a, cur := range mineAccounts {
-		if cur != cust.Currency && fx == nil {
+		if cust.Currency != "" && cur != cust.Currency && fx == nil {
 			fxItems = append(fxItems, fmt.Sprintf("%s账户为 %s，客户按 %s 结算，但客户未配置汇率", MMAccountLabel(a), cur, cust.Currency))
 		}
 	}

@@ -35,7 +35,7 @@ const activeCustomers = computed(() => customers.value.filter((c) => c.status ==
 const showForm = ref(false)
 const formError = ref('')
 const saving = ref(false)
-const emptyDraft = () => ({ id: 0, name: '', currency: 'CNY', fxRate: '', status: 'active', note: '' })
+const emptyDraft = () => ({ id: 0, name: '', currency: '', fxRate: '', status: 'active', note: '' })
 const draft = ref(emptyDraft())
 
 function openCreate() {
@@ -204,7 +204,7 @@ defineExpose({ loadCustomers })
         <tbody>
           <tr v-for="c in customers" :key="c.id" :class="{ warn: c.id === selectedId }">
             <td><strong>{{ c.name }}</strong></td>
-            <td>{{ c.currency }}</td>
+            <td>{{ c.currency ? '统一折算为 ' + c.currency : '按原币种（国内 CNY / 海外 USD）' }}</td>
             <td>{{ c.fxRate || '—' }}</td>
             <td class="num">{{ c.keyCount }}</td>
             <td><span class="mm-badge" :class="c.status === 'active' ? 'ok' : ''">{{ c.status === 'active' ? '启用' : '已停用' }}</span></td>
@@ -338,13 +338,14 @@ defineExpose({ loadCustomers })
             <label>
               <span>结算币种</span>
               <select v-model="draft.currency" class="mm-select">
-                <option value="CNY">CNY（人民币）</option>
-                <option value="USD">USD（美元）</option>
+                <option value="">不指定（国内 CNY、海外 USD 各按原币种）</option>
+                <option value="CNY">统一折算为 CNY（人民币）</option>
+                <option value="USD">统一折算为 USD（美元）</option>
               </select>
             </label>
-            <label>
+            <label v-if="draft.currency">
               <span>汇率（1 单位外币 = ? {{ draft.currency }}）</span>
-              <input v-model="draft.fxRate" type="text" class="mm-input" placeholder="账单币种与结算币种不同时必填，如 7.2" />
+              <input v-model="draft.fxRate" type="text" class="mm-input" placeholder="另一币种的消费折算用，如 7.2" />
             </label>
             <label>
               <span>状态</span>
@@ -358,7 +359,10 @@ defineExpose({ loadCustomers })
             备注
             <textarea v-model="draft.note" class="mm-textarea" rows="2"></textarea>
           </label>
-          <p class="mm-hint">国内账户是 CNY、海外账户是 USD，两者永不合并；海外消费若约定按 CNY 结算，在这里配汇率，账单里会单列「汇率」列。</p>
+          <p class="mm-hint">
+            默认不指定结算币种：客户同时有国内公户和海外公户，账单里国内（CNY）、海外（USD）分 sheet 各按原币种结算，永不合并。
+            只有国内或只有海外公户、想统一按一种币种结算的客户，才选择结算币种并填写汇率，账单里会单列「汇率」和折算后金额。
+          </p>
           <p class="mm-error" v-if="formError">{{ formError }}</p>
         </div>
         <div class="mm-modal-foot">

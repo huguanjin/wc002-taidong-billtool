@@ -267,7 +267,7 @@ defineExpose({ loadBatches })
             客户
             <select v-model="customerId" class="mm-select">
               <option :value="0">选择客户…</option>
-              <option v-for="c in customers" :key="c.id" :value="c.id">{{ c.name }}（{{ c.currency }}）</option>
+              <option v-for="c in customers" :key="c.id" :value="c.id">{{ c.name }}{{ c.currency ? '（折算 ' + c.currency + '）' : '' }}</option>
             </select>
           </label>
           <label><input v-model="periodMode" type="radio" value="month" /> 单月</label>

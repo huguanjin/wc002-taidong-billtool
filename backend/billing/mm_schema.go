@@ -65,13 +65,18 @@ func EnsureMMSchema(cfg PGConfig) error {
 		`CREATE TABLE IF NOT EXISTS mm_customer (
 			id BIGSERIAL PRIMARY KEY,
 			name TEXT NOT NULL UNIQUE,
-			currency TEXT NOT NULL DEFAULT 'CNY' CHECK (currency IN ('CNY','USD')),
+			currency TEXT NOT NULL DEFAULT '',
 			fx_rate NUMERIC(20,6),
 			status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled')),
 			note TEXT NOT NULL DEFAULT '',
 			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 		)`,
+		// currency：客户的结算币种，空 = 不指定（国内 CNY、海外 USD 各按原币种结算，默认）。老库放宽约束与默认值。
+		`ALTER TABLE mm_customer DROP CONSTRAINT IF EXISTS mm_customer_currency_check`,
+		`ALTER TABLE mm_customer DROP CONSTRAINT IF EXISTS mm_customer_currency_chk`,
+		`ALTER TABLE mm_customer ADD CONSTRAINT mm_customer_currency_chk CHECK (currency IN ('','CNY','USD'))`,
+		`ALTER TABLE mm_customer ALTER COLUMN currency SET DEFAULT ''`,
 		`CREATE TABLE IF NOT EXISTS mm_key (
 			key_id TEXT PRIMARY KEY,
 			latest_name TEXT NOT NULL DEFAULT '',
@@ -113,6 +118,8 @@ func EnsureMMSchema(cfg PGConfig) error {
 			CHECK ((owner_type = 'official' AND customer_id = 0) OR (owner_type = 'customer' AND customer_id > 0))
 		)`,
 		`CREATE INDEX IF NOT EXISTS mm_discount_rule_owner_idx ON mm_discount_rule (owner_type, customer_id, scope, target)`,
+		// kind：base 总折扣 / override 子规则（临时优惠，优先级高于总折扣）。老库补列，老规则都是总折扣。
+		`ALTER TABLE mm_discount_rule ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'base' CHECK (kind IN ('base','override'))`,
 		`CREATE TABLE IF NOT EXISTS mm_bill_import (
 			id BIGSERIAL PRIMARY KEY,
 			file_hash TEXT NOT NULL,

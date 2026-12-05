@@ -98,7 +98,11 @@ const timelineGroups = computed(() => {
   return out
 })
 
+const OPEN_START = '1970-01-01' // 总折扣不填开始日期时后端存的值
 function rangeText(r) {
+  const open = r.startDate === OPEN_START
+  if (open && !r.endDate) return '长期有效'
+  if (open) return `截止 ${r.endDate}`
   return r.endDate ? `${r.startDate} ~ ${r.endDate}` : `${r.startDate} 起长期`
 }
 
@@ -106,8 +110,9 @@ function rangeText(r) {
 const showForm = ref(false)
 const formError = ref('')
 const saving = ref(false)
-const emptyDraft = () => ({ id: 0, scope: 'model', target: '', discount: '', startDate: '', endDate: '', note: '' })
+const emptyDraft = () => ({ id: 0, scope: 'model', kind: 'base', target: '', targets: [], discount: '', startDate: '', endDate: '', note: '' })
 const draft = ref(emptyDraft())
+const targetFilter = ref('')
 
 const scopeChoices = computed(() => (isCustomer.value ? ['model', 'series', 'default'] : ['model', 'series']))
 const targetChoices = computed(() => {
@@ -116,16 +121,47 @@ const targetChoices = computed(() => {
   return []
 })
 
+// 新增时模型 / 系列可多选；编辑已有规则时目标固定，仍是单选。
+const multiTarget = computed(() => draft.value.id === 0 && draft.value.scope !== 'default')
+const filteredTargetChoices = computed(() => {
+  const kw = targetFilter.value.trim().toLowerCase()
+  return targetChoices.value.filter((t) => !kw || t.label.toLowerCase().includes(kw))
+})
+const allFilteredPicked = computed(
+  () => filteredTargetChoices.value.length > 0 && filteredTargetChoices.value.every((t) => draft.value.targets.includes(t.value)),
+)
+function toggleAllFiltered(e) {
+  const shown = filteredTargetChoices.value.map((t) => t.value)
+  const rest = draft.value.targets.filter((v) => !shown.includes(v))
+  draft.value.targets = e.target.checked ? rest.concat(shown) : rest
+}
+function onScopeChange() {
+  draft.value.target = ''
+  draft.value.targets = []
+  targetFilter.value = ''
+}
+
 function openCreate() {
   formError.value = ''
   message.value = ''
   draft.value = emptyDraft()
+  targetFilter.value = ''
   showForm.value = true
 }
 function openEdit(r) {
   formError.value = ''
   message.value = ''
-  draft.value = { id: r.id, scope: r.scope, target: r.target, discount: r.discount, startDate: r.startDate, endDate: r.endDate || '', note: r.note || '' }
+  draft.value = {
+    id: r.id,
+    scope: r.scope,
+    kind: r.kind || 'base',
+    target: r.target,
+    targets: [],
+    discount: r.discount,
+    startDate: r.startDate === OPEN_START ? '' : r.startDate,
+    endDate: r.endDate || '',
+    note: r.note || '',
+  }
   showForm.value = true
 }
 function closeForm() {
@@ -138,10 +174,29 @@ async function saveRule() {
     formError.value = '请先选择客户'
     return
   }
+  const owner = { ownerType: props.ownerType, customerId: isCustomer.value ? customerId.value : 0 }
   saving.value = true
   try {
-    await mmPost('/api/mm/rules/save', { ...draft.value, ownerType: props.ownerType, customerId: isCustomer.value ? customerId.value : 0 }, unauth)
-    message.value = draft.value.id > 0 ? '已更新规则' : '已新增规则'
+    if (multiTarget.value) {
+      if (draft.value.targets.length === 0) {
+        formError.value = `请至少选择一个${draft.value.scope === 'model' ? '模型' : '系列'}`
+        return
+      }
+      if (draft.value.kind === 'override' && (!draft.value.startDate || !draft.value.endDate)) {
+        formError.value = '子规则（临时优惠）必须填写生效开始日期和结束日期'
+        return
+      }
+      const d = draft.value
+      const data = await mmPost(
+        '/api/mm/rules/batch',
+        { ...owner, scope: d.scope, kind: d.kind, targets: d.targets, discount: d.discount, startDate: d.startDate, endDate: d.endDate, note: d.note },
+        unauth,
+      )
+      message.value = `已新增 ${data.created} 条规则`
+    } else {
+      await mmPost('/api/mm/rules/save', { ...draft.value, ...owner }, unauth)
+      message.value = draft.value.id > 0 ? '已更新规则' : '已新增规则'
+    }
     closeForm()
     await loadRules()
   } catch (err) {
@@ -167,13 +222,13 @@ async function deleteRule(r) {
 
 // ---------- 按系列批量 ----------
 const showBatch = ref(false)
-const batch = ref({ seriesCode: '', discount: '', startDate: '', endDate: '', note: '' })
+const batch = ref({ seriesCode: '', kind: 'base', discount: '', startDate: '', endDate: '', note: '' })
 const batchError = ref('')
 
 function openBatch() {
   batchError.value = ''
   message.value = ''
-  batch.value = { seriesCode: '', discount: '', startDate: '', endDate: '', note: '' }
+  batch.value = { seriesCode: '', kind: 'base', discount: '', startDate: '', endDate: '', note: '' }
   showBatch.value = true
 }
 
@@ -308,7 +363,7 @@ async function loadCoverage() {
     )
     coverage.value = data.coverage
     fillSelected.value = {}
-    fill.value = { discount: '', startDate: data.coverage.periodStart, endDate: '' }
+    fill.value = { discount: '', startDate: '', endDate: '' }
   } catch (err) {
     coverageError.value = '读取失败：' + err.message
   } finally {
@@ -403,7 +458,7 @@ defineExpose({ loadRules })
         <label><input v-model="viewMode" type="radio" value="timeline" /> 时间轴</label>
       </div>
       <p class="mm-hint">
-        匹配优先级：模型级(30) &gt; 系列级(20) &gt; 默认(10)；同一目标的生效区间不能重叠，结束日期留空 = 长期有效（区间含首含尾）。折扣 1.00 = 原价。
+        匹配优先级：子规则（临时优惠）高于任何总折扣；同类内 模型级 &gt; 系列级 &gt; 默认。总折扣长期有效、开始日期可留空；官方偶尔的短期优惠建「子规则」，到期后自动回到总折扣，不用把总折扣拆成多段。同一目标同类规则的生效区间不能重叠；折扣 1.00 = 原价。
       </p>
       <span class="mm-ok" v-if="message">{{ message }}</span>
       <p class="mm-error" v-if="error">{{ error }}</p>
@@ -418,6 +473,7 @@ defineExpose({ loadRules })
             <tr>
               <th>范围</th>
               <th>目标（模型 / 系列）</th>
+              <th>类型</th>
               <th>所属系列</th>
               <th class="num">折扣</th>
               <th>生效区间</th>
@@ -436,6 +492,10 @@ defineExpose({ loadRules })
             <tr v-for="r in shownRules" :key="r.id" :class="{ bad: r.inverted }">
               <td>{{ scopeLabel[r.scope] }}</td>
               <td>{{ r.target || '客户默认折扣' }}</td>
+              <td>
+                <span class="mm-badge warn" v-if="r.kind === 'override'">子规则</span>
+                <span class="mm-badge" v-else>总折扣</span>
+              </td>
               <td>{{ r.seriesCode }}</td>
               <td class="num"><strong>{{ r.discount }}</strong></td>
               <td>{{ rangeText(r) }}</td>
@@ -475,6 +535,8 @@ defineExpose({ loadRules })
               <td>
                 <div v-for="seg in g.segs" :key="seg.id">
                   <span class="mm-badge" :class="seg.state === 'active' ? 'ok' : ''">{{ stateLabel[seg.state] }}</span>
+                  <span class="mm-badge warn" v-if="seg.kind === 'override'">子规则</span>
+                  <span class="mm-badge" v-else>总折扣</span>
                   {{ rangeText(seg) }} → <strong>{{ seg.discount }}</strong>
                   <span class="mm-badge bad" v-if="seg.inverted">倒挂</span>
                   <span class="mm-hint" v-if="seg.note">　{{ seg.note }}</span>
@@ -562,30 +624,60 @@ defineExpose({ loadRules })
           <div class="mm-grid">
             <label>
               <span>范围</span>
-              <select v-model="draft.scope" class="mm-select" @change="draft.target = ''">
+              <select v-model="draft.scope" class="mm-select" @change="onScopeChange">
                 <option v-for="sc in scopeChoices" :key="sc" :value="sc">{{ sc === 'model' ? '按模型' : sc === 'series' ? '按系列' : '客户默认折扣（兜底）' }}</option>
               </select>
             </label>
-            <label v-if="draft.scope !== 'default'">
+            <label v-if="draft.scope !== 'default' && !multiTarget">
               <span>{{ draft.scope === 'model' ? '模型' : '系列' }}<em class="mm-req">*</em></span>
               <select v-model="draft.target" class="mm-select">
                 <option value="">请选择…</option>
                 <option v-for="t in targetChoices" :key="t.value" :value="t.value">{{ t.label }}</option>
               </select>
             </label>
+            <div v-if="multiTarget" style="grid-column: 1 / -1">
+              <div class="mm-toolbar" style="margin-bottom: 4px">
+                <span style="font-size: 13px; color: #444">
+                  {{ draft.scope === 'model' ? '模型' : '系列' }}（可多选，已选 {{ draft.targets.length }}）<em class="mm-req">*</em>
+                </span>
+                <input v-model="targetFilter" type="text" class="mm-input" placeholder="关键字筛选" style="width: 160px" />
+                <label>
+                  <input type="checkbox" :checked="allFilteredPicked" @change="toggleAllFiltered" />
+                  全选当前列表（{{ filteredTargetChoices.length }}）
+                </label>
+              </div>
+              <div class="mm-scroll" style="max-height: 180px; border: 1px solid #e2e2e2; border-radius: 4px; padding: 6px 10px">
+                <label v-for="tc in filteredTargetChoices" :key="tc.value" style="flex-direction: row; align-items: center; gap: 6px">
+                  <input v-model="draft.targets" type="checkbox" :value="tc.value" />
+                  {{ tc.label }}
+                </label>
+                <span class="mm-hint" v-if="filteredTargetChoices.length === 0">没有符合条件的选项</span>
+              </div>
+              <span class="mm-hint">所选目标各建一条同折扣、同区间的规则；任何一个有日期冲突则整批不保存。</span>
+            </div>
             <label>
               <span>折扣（0.01 ~ 1.00，1.00 = 原价）<em class="mm-req">*</em></span>
               <input v-model="draft.discount" type="text" class="mm-input" placeholder="如 0.8" />
             </label>
             <label>
-              <span>生效开始日期<em class="mm-req">*</em></span>
+              <span>规则类型</span>
+              <select v-model="draft.kind" class="mm-select">
+                <option value="base">总折扣（长期有效的常规折扣）</option>
+                <option value="override">子规则（短期优惠，优先于总折扣）</option>
+              </select>
+            </label>
+            <label>
+              <span>生效开始日期<em class="mm-req" v-if="draft.kind === 'override'">*</em><span class="mm-hint" v-else>（留空 = 一直有效）</span></span>
               <input v-model="draft.startDate" type="date" class="mm-input" />
             </label>
             <label>
-              <span>生效结束日期（留空 = 长期有效）</span>
+              <span>生效结束日期<em class="mm-req" v-if="draft.kind === 'override'">*</em><span class="mm-hint" v-else>（留空 = 长期有效）</span></span>
               <input v-model="draft.endDate" type="date" class="mm-input" />
             </label>
           </div>
+          <p class="mm-hint" v-if="draft.kind === 'override'">
+            子规则只在所填日期内盖过总折扣，到期自动回到总折扣，总折扣不用拆成多段；同一目标的子规则之间日期不能重叠。
+          </p>
           <label style="font-size: 13px; color: #444">
             备注
             <textarea v-model="draft.note" class="mm-textarea" rows="2"></textarea>
@@ -620,11 +712,18 @@ defineExpose({ loadRules })
               <input v-model="batch.discount" type="text" class="mm-input" />
             </label>
             <label>
-              <span>生效开始日期<em class="mm-req">*</em></span>
+              <span>规则类型</span>
+              <select v-model="batch.kind" class="mm-select">
+                <option value="base">总折扣</option>
+                <option value="override">子规则（短期优惠，优先于总折扣）</option>
+              </select>
+            </label>
+            <label>
+              <span>生效开始日期<em class="mm-req" v-if="batch.kind === 'override'">*</em><span class="mm-hint" v-else>（留空 = 一直有效）</span></span>
               <input v-model="batch.startDate" type="date" class="mm-input" />
             </label>
             <label>
-              <span>生效结束日期（留空 = 长期）</span>
+              <span>生效结束日期<em class="mm-req" v-if="batch.kind === 'override'">*</em><span class="mm-hint" v-else>（留空 = 长期）</span></span>
               <input v-model="batch.endDate" type="date" class="mm-input" />
             </label>
           </div>

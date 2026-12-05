@@ -257,10 +257,10 @@ func TestPGMMRuleSaveConflictBatchAndCopy(t *testing.T) {
 	assert.Contains(t, after, `"0.7500"`)
 
 	// 按系列批量：H3 系列所有模型各一条；有冲突则整体回滚
-	h3, err := SaveMMSeriesRules(cfg, MMOwnerCustomer, cust.ID, "H3", "0.85", "2026-11-01", "", "H3 系列", "tester")
+	h3, err := SaveMMSeriesRules(cfg, MMOwnerCustomer, cust.ID, "H3", "", "0.85", "2026-11-01", "", "H3 系列", "tester")
 	require.NoError(t, err)
 	assert.Equal(t, mmCount(t, cfg, `SELECT COUNT(*) FROM mm_model WHERE series_code='H3'`), len(h3))
-	_, err = SaveMMSeriesRules(cfg, MMOwnerCustomer, cust.ID, "H3", "0.9", "2026-11-10", "", "", "tester")
+	_, err = SaveMMSeriesRules(cfg, MMOwnerCustomer, cust.ID, "H3", "", "0.9", "2026-11-10", "", "", "tester")
 	require.Error(t, err)
 	assert.Equal(t, len(h3), mmCount(t, cfg, `SELECT COUNT(*) FROM mm_discount_rule WHERE scope='model' AND target LIKE '%H3%'`), "批量失败整体回滚")
 
@@ -307,6 +307,71 @@ func TestPGMMRuleSaveConflictBatchAndCopy(t *testing.T) {
 }
 
 // 验收 2 / 3 / 4 + 出账、快照、重出、差异、导出、回写。
+func TestPGMMOverrideRules(t *testing.T) {
+	cfg := testPG(t)
+	require.NoError(t, EnsureMMSchema(cfg))
+	require.NoError(t, EnsureMMSchema(cfg))
+	_, _, err := mmImportNovember(t, cfg, false)
+	require.NoError(t, err)
+	mmClassifyAll(t, cfg)
+	cust, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "数眼", Currency: "CNY", FxRate: "7.2"}, "tester")
+	require.NoError(t, err)
+
+	in := MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: cust.ID, Scope: MMScopeSeries, Target: "M3", Discount: "0.8"}
+	base, err := SaveMMRule(cfg, in, "tester") // 总折扣：不填开始日期
+	require.NoError(t, err)
+	assert.Equal(t, MMRuleOpenStart, base.StartDate)
+
+	ov := in
+	ov.Kind, ov.Discount, ov.StartDate, ov.EndDate = MMKindOverride, "0.6", "2026-11-20", "2026-11-22"
+	saved, err := SaveMMRule(cfg, ov, "tester")
+	require.NoError(t, err, "子规则可以与总折扣重叠")
+	assert.Equal(t, 120, saved.Priority)
+
+	ov2 := ov
+	ov2.StartDate, ov2.EndDate = "2026-11-22", "2026-11-25"
+	_, err = SaveMMRule(cfg, ov2, "tester")
+	assert.ErrorContains(t, err, "规则冲突")
+
+	views, err := ListMMRules(cfg, MMRuleFilter{OwnerType: MMOwnerCustomer, CustomerID: cust.ID})
+	require.NoError(t, err)
+	kinds := map[string]int{}
+	for _, v := range views {
+		kinds[v.Kind]++
+	}
+	assert.Equal(t, map[string]int{MMKindBase: 1, MMKindOverride: 1}, kinds)
+
+	// 整月复制只复制有结束日期的规则：子规则会平移，总折扣（长期）不动。
+	cp, err := CopyMMRulesToNextMonth(cfg, MMOwnerCustomer, cust.ID, "2026-11", "tester")
+	require.NoError(t, err)
+	assert.Equal(t, 1, cp.Count)
+	assert.Equal(t, MMKindOverride, cp.Created[0].Kind)
+	assert.Equal(t, "2026-12-20", cp.Created[0].StartDate)
+}
+
+func TestPGMMSchemaRelaxesOldCustomerCurrencyConstraint(t *testing.T) {
+	cfg := testPG(t)
+	db := openPG(t, cfg)
+	// 老版本的建表：结算币种有 NOT NULL DEFAULT 'CNY' 与 CHECK(CNY/USD)。
+	_, err := db.Exec(`CREATE TABLE mm_customer (
+		id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+		currency TEXT NOT NULL DEFAULT 'CNY' CHECK (currency IN ('CNY','USD')),
+		fx_rate NUMERIC(20,6), status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled')),
+		note TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`)
+	require.NoError(t, err)
+	require.NoError(t, EnsureMMSchema(cfg))
+	require.NoError(t, EnsureMMSchema(cfg))
+	c, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "双公户客户"}, "tester")
+	require.NoError(t, err)
+	assert.Equal(t, "", c.Currency)
+	c, err = UpsertMMCustomer(cfg, MMCustomerInput{Name: "只有海外", Currency: "CNY", FxRate: "7.2"}, "tester")
+	require.NoError(t, err)
+	assert.Equal(t, "CNY", c.Currency)
+	assert.Equal(t, "7.2", c.FxRate)
+	_, err = UpsertMMCustomer(cfg, MMCustomerInput{Name: "坏币种", Currency: "EUR"}, "tester")
+	assert.Error(t, err)
+}
+
 func TestPGMMBillingEndToEnd(t *testing.T) {
 	cfg := testPG(t)
 	require.NoError(t, EnsureMMSchema(cfg))
@@ -318,7 +383,7 @@ func TestPGMMBillingEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	_, err = BindMMKeys(cfg, cust.ID, []string{keyDataeyes, keyDataeyes2, keyDataeyes11}, "tester")
 	require.NoError(t, err)
-	other, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "其他", Currency: "CNY", FxRate: "7.2"}, "tester")
+	other, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "其他"}, "tester") // 默认：不指定结算币种
 	require.NoError(t, err)
 	var rest []string
 	keys, err := ListMMKeys(cfg, MMKeyFilter{Unbound: true})

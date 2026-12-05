@@ -203,6 +203,16 @@ function clearSelected() {
   selected.value = {}
 }
 
+// 表头全选框：只作用于当前筛选出来的模型，再点一次取消这些模型的勾选（不影响筛选之外已勾选的）。
+const shownSelectedCount = computed(() => shownModels.value.filter((m) => selected.value[m.modelName]).length)
+const allShownSelected = computed(() => shownModels.value.length > 0 && shownSelectedCount.value === shownModels.value.length)
+const someShownSelected = computed(() => shownSelectedCount.value > 0 && !allShownSelected.value)
+function toggleAllShown(e) {
+  const next = { ...selected.value }
+  for (const m of shownModels.value) next[m.modelName] = e.target.checked
+  selected.value = next
+}
+
 async function classify() {
   modelsMsg.value = ''
   modelsError.value = ''
@@ -493,7 +503,17 @@ defineExpose({ loadImports })
         <table class="mm-table" v-if="shownModels.length > 0">
           <thead>
             <tr>
-              <th></th>
+              <th>
+                <label style="display: flex; align-items: center; gap: 4px; white-space: nowrap">
+                  <input
+                    type="checkbox"
+                    :checked="allShownSelected"
+                    :indeterminate.prop="someShownSelected"
+                    @change="toggleAllShown"
+                  />
+                  全选
+                </label>
+              </th>
               <th>模型</th>
               <th>系列</th>
               <th>计量单位</th>

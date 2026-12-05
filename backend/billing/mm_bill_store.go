@@ -359,7 +359,7 @@ func IssueMMBill(cfg PGConfig, customerID int64, start, end string, includeZero 
 	}
 
 	var fx *MMDec
-	if in.Customer.FxRate != "" {
+	if in.Customer.FxRate != "" && in.Customer.Currency != "" {
 		d := MustMMDec(in.Customer.FxRate)
 		fx = &d
 	}
@@ -372,8 +372,9 @@ func IssueMMBill(cfg PGConfig, customerID int64, start, end string, includeZero 
 				accLines = append(accLines, l)
 			}
 		}
+		// 汇率每个账户行都存（同一客户同一批次一致），读取时不依赖哪一行恰好需要折算。
 		var fxArg interface{}
-		if fx != nil && acc.Currency != in.Customer.Currency {
+		if fx != nil {
 			fxArg = fx.Fixed(6)
 		}
 		var billID int64
@@ -576,13 +577,16 @@ func loadMMBatch(q mmQ, batchID int64) (*MMIssuedBatch, error) {
 	var fxStr string
 	for rows.Next() {
 		var br MMBillRow
-		var tl, ts, al, as string
+		var tl, ts, al, as, rowFx string
 		info := &out.Info
 		if err := rows.Scan(&br.BillID, &info.CustomerID, &info.CustomerName, &br.Account, &info.PeriodStart, &info.PeriodEnd,
-			&br.Currency, &info.SettleCurrency, &fxStr, &info.Version, &info.Status, &br.LineCount, &br.ZeroExcluded, &tl, &ts, &al, &as,
+			&br.Currency, &info.SettleCurrency, &rowFx, &info.Version, &info.Status, &br.LineCount, &br.ZeroExcluded, &tl, &ts, &al, &as,
 			&info.IncludeZero, &info.Confirmed, &info.IssuedAt, &info.CreatedBy); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		if rowFx != "" {
+			fxStr = rowFx // 老数据里汇率只存在需要折算的那一行，取非空的
 		}
 		br.AccountLabel = MMAccountLabel(br.Account)
 		br.TotalList, br.TotalSettle = MustMMDec(tl).Fixed(4), MustMMDec(ts).Fixed(4)

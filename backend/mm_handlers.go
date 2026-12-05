@@ -479,6 +479,7 @@ func mmRuleSeriesBatch(w http.ResponseWriter, r *http.Request, cfg billing.PGCon
 		OwnerType  string `json:"ownerType"`
 		CustomerID int64  `json:"customerId"`
 		SeriesCode string `json:"seriesCode"`
+		Kind       string `json:"kind"`
 		Discount   string `json:"discount"`
 		StartDate  string `json:"startDate"`
 		EndDate    string `json:"endDate"`
@@ -487,7 +488,7 @@ func mmRuleSeriesBatch(w http.ResponseWriter, r *http.Request, cfg billing.PGCon
 	if !decodeJSONBody(w, r, &in) {
 		return
 	}
-	rules, err := billing.SaveMMSeriesRules(cfg, in.OwnerType, in.CustomerID, in.SeriesCode, in.Discount, in.StartDate, in.EndDate, in.Note, mmActor())
+	rules, err := billing.SaveMMSeriesRules(cfg, in.OwnerType, in.CustomerID, in.SeriesCode, in.Kind, in.Discount, in.StartDate, in.EndDate, in.Note, mmActor())
 	if err != nil {
 		mmFail(w, err)
 		return
@@ -495,12 +496,15 @@ func mmRuleSeriesBatch(w http.ResponseWriter, r *http.Request, cfg billing.PGCon
 	writeJSON(w, http.StatusOK, map[string]interface{}{"created": len(rules)})
 }
 
-// mmRuleBatch 批量补配：给一批模型各建一条模型级规则（覆盖率页的「未配置清单」用）。
+// mmRuleBatch 批量建规则：给一批模型或系列各建一条规则（新增规则多选、覆盖率页「未配置清单」补配都用它），全部成功或全部失败。
 func mmRuleBatch(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
 	var in struct {
 		OwnerType  string   `json:"ownerType"`
 		CustomerID int64    `json:"customerId"`
+		Scope      string   `json:"scope"` // model（默认）或 series
+		Kind       string   `json:"kind"`  // base 总折扣（默认）/ override 子规则
 		Models     []string `json:"models"`
+		Targets    []string `json:"targets"`
 		Discount   string   `json:"discount"`
 		StartDate  string   `json:"startDate"`
 		EndDate    string   `json:"endDate"`
@@ -509,9 +513,18 @@ func mmRuleBatch(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
 	if !decodeJSONBody(w, r, &in) {
 		return
 	}
-	inputs := make([]billing.MMRuleInput, 0, len(in.Models))
-	for _, m := range in.Models {
-		inputs = append(inputs, billing.MMRuleInput{OwnerType: in.OwnerType, CustomerID: in.CustomerID, Scope: billing.MMScopeModel,
+	scope := in.Scope
+	if scope == "" {
+		scope = billing.MMScopeModel
+	}
+	if scope != billing.MMScopeModel && scope != billing.MMScopeSeries {
+		httpError(w, http.StatusBadRequest, "批量创建只支持按模型或按系列")
+		return
+	}
+	targets := append(append([]string{}, in.Models...), in.Targets...)
+	inputs := make([]billing.MMRuleInput, 0, len(targets))
+	for _, m := range targets {
+		inputs = append(inputs, billing.MMRuleInput{OwnerType: in.OwnerType, CustomerID: in.CustomerID, Scope: scope, Kind: in.Kind,
 			Target: m, Discount: in.Discount, StartDate: in.StartDate, EndDate: in.EndDate, Note: in.Note})
 	}
 	rules, err := billing.SaveMMRulesBatch(cfg, inputs, mmActor())

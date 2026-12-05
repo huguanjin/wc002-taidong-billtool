@@ -29,12 +29,42 @@ func MMScopePriority(scope string) int {
 	return 10
 }
 
+const (
+	// MMKindBase 总折扣：长期有效的常规折扣。
+	MMKindBase = "base"
+	// MMKindOverride 子规则：官方偶尔的短期优惠。优先级高于任何总折扣，
+	// 这样总折扣不必为了一次临时调整拆成多个时间段，调整结束后总折扣自然恢复。
+	MMKindOverride = "override"
+
+	// MMRuleOpenStart 总折扣不填开始日期时的存储值，等价于「从最早起生效」。
+	MMRuleOpenStart = "1970-01-01"
+
+	mmOverrideBonus = 100
+)
+
+func mmKindOf(kind string) string {
+	if kind == MMKindOverride {
+		return MMKindOverride
+	}
+	return MMKindBase
+}
+
+// MMRulePriority 规则优先级：子规则一律高于总折扣；同类内仍是 模型 > 系列 > 默认。
+func MMRulePriority(kind, scope string) int {
+	p := MMScopePriority(scope)
+	if mmKindOf(kind) == MMKindOverride {
+		p += mmOverrideBonus
+	}
+	return p
+}
+
 // MMRule 一条折扣规则。日期为 YYYY-MM-DD 文本；EndDate 为空表示长期有效；区间含首含尾。
 type MMRule struct {
 	ID         int64  `json:"id"`
 	OwnerType  string `json:"ownerType"`
 	CustomerID int64  `json:"customerId"`
 	Scope      string `json:"scope"`
+	Kind       string `json:"kind"`
 	Target     string `json:"target"`
 	Discount   MMDec  `json:"-"`
 	StartDate  string `json:"startDate"`
@@ -118,7 +148,8 @@ func mmRangesOverlap(s1, e1, s2, e2 string) bool {
 	return s1 <= e2 && s2 <= e1
 }
 
-// MMFindRuleConflict 在已有规则里找与候选规则「同一 owner/customer/scope/target 且日期区间重叠」的那条。
+// MMFindRuleConflict 在已有规则里找与候选规则「同一 owner/customer/scope/target/类型 且日期区间重叠」的那条。
+// 总折扣与子规则互不冲突（子规则就是用来临时盖过总折扣的）；同类型之间仍不允许重叠。
 func MMFindRuleConflict(existing []MMRule, cand MMRule) *MMRule {
 	for i := range existing {
 		r := &existing[i]
@@ -126,6 +157,9 @@ func MMFindRuleConflict(existing []MMRule, cand MMRule) *MMRule {
 			continue
 		}
 		if r.OwnerType != cand.OwnerType || r.CustomerID != cand.CustomerID || r.Scope != cand.Scope || r.Target != cand.Target {
+			continue
+		}
+		if mmKindOf(r.Kind) != mmKindOf(cand.Kind) {
 			continue
 		}
 		if mmRangesOverlap(r.StartDate, r.EndDate, cand.StartDate, cand.EndDate) {
@@ -136,7 +170,12 @@ func MMFindRuleConflict(existing []MMRule, cand MMRule) *MMRule {
 }
 
 func mmRuleRangeText(r MMRule) string {
-	if r.EndDate == "" {
+	switch {
+	case r.StartDate == MMRuleOpenStart && r.EndDate == "":
+		return "长期有效"
+	case r.StartDate == MMRuleOpenStart:
+		return "截止 " + r.EndDate
+	case r.EndDate == "":
 		return r.StartDate + " 起长期有效"
 	}
 	return r.StartDate + " ~ " + r.EndDate
@@ -152,12 +191,13 @@ func mmScopeLabel(scope string) string {
 	return "默认"
 }
 
-// MMRuleInput 保存规则的入参。ID 为 0 表示新增。
+// MMRuleInput 保存规则的入参。ID 为 0 表示新增。Kind 为空 = 总折扣。
 type MMRuleInput struct {
 	ID         int64  `json:"id"`
 	OwnerType  string `json:"ownerType"`
 	CustomerID int64  `json:"customerId"`
 	Scope      string `json:"scope"`
+	Kind       string `json:"kind"`
 	Target     string `json:"target"`
 	Discount   string `json:"discount"`
 	StartDate  string `json:"startDate"`
@@ -169,7 +209,7 @@ type MMRuleInput struct {
 func mmNormalizeRule(in MMRuleInput) (MMRule, error) {
 	r := MMRule{
 		ID: in.ID, OwnerType: strings.TrimSpace(in.OwnerType), CustomerID: in.CustomerID,
-		Scope: strings.TrimSpace(in.Scope), Target: strings.TrimSpace(in.Target),
+		Scope: strings.TrimSpace(in.Scope), Kind: mmKindOf(strings.TrimSpace(in.Kind)), Target: strings.TrimSpace(in.Target),
 		StartDate: strings.TrimSpace(in.StartDate), EndDate: strings.TrimSpace(in.EndDate), Note: strings.TrimSpace(in.Note),
 	}
 	switch r.OwnerType {
@@ -195,7 +235,7 @@ func mmNormalizeRule(in MMRuleInput) (MMRule, error) {
 	default:
 		return r, fmt.Errorf("规则范围只能是模型、系列或默认")
 	}
-	r.Priority = MMScopePriority(r.Scope)
+	r.Priority = MMRulePriority(r.Kind, r.Scope)
 
 	d, err := ParseMMDec(in.Discount)
 	if err != nil {
@@ -209,6 +249,14 @@ func mmNormalizeRule(in MMRuleInput) (MMRule, error) {
 	}
 	r.Discount = d
 
+	if r.Kind == MMKindOverride {
+		// 子规则是短期优惠，起止日期都必须给，否则就成了盖过总折扣的永久规则。
+		if r.StartDate == "" || r.EndDate == "" {
+			return r, fmt.Errorf("子规则（临时优惠）必须填写生效开始日期和结束日期；长期有效的折扣请建「总折扣」")
+		}
+	} else if r.StartDate == "" {
+		r.StartDate = MMRuleOpenStart // 总折扣不填开始日期 = 一直有效
+	}
 	if !mmValidDate(r.StartDate) {
 		return r, fmt.Errorf("生效开始日期不合法")
 	}
@@ -224,7 +272,7 @@ func mmNormalizeRule(in MMRuleInput) (MMRule, error) {
 }
 
 const mmRuleSelect = `SELECT id, owner_type, customer_id, scope, target, discount::text, start_date::text, COALESCE(end_date::text,''),
-	priority, note, to_char(updated_at,'YYYY-MM-DD HH24:MI:SS'), updated_by FROM mm_discount_rule`
+	priority, note, to_char(updated_at,'YYYY-MM-DD HH24:MI:SS'), updated_by, kind FROM mm_discount_rule`
 
 type mmQuerier interface {
 	Query(query string, args ...interface{}) (*sql.Rows, error)
@@ -237,7 +285,7 @@ func scanMMRules(rows *sql.Rows) ([]MMRule, error) {
 		var r MMRule
 		var disc string
 		if err := rows.Scan(&r.ID, &r.OwnerType, &r.CustomerID, &r.Scope, &r.Target, &disc, &r.StartDate, &r.EndDate,
-			&r.Priority, &r.Note, &r.UpdatedAt, &r.UpdatedBy); err != nil {
+			&r.Priority, &r.Note, &r.UpdatedAt, &r.UpdatedBy, &r.Kind); err != nil {
 			return nil, err
 		}
 		r.Discount = MustMMDec(disc)
@@ -450,9 +498,9 @@ func saveMMRuleTx(tx *sql.Tx, in MMRuleInput, actor string, existing *[]MMRule) 
 	}
 	var before interface{}
 	if r.ID == 0 {
-		err = tx.QueryRow(`INSERT INTO mm_discount_rule (owner_type, customer_id, scope, target, discount, start_date, end_date, priority, note, updated_by)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
-			r.OwnerType, r.CustomerID, r.Scope, r.Target, r.Discount.Fixed(4), r.StartDate, nullStr(r.EndDate), r.Priority, r.Note, actor).Scan(&r.ID)
+		err = tx.QueryRow(`INSERT INTO mm_discount_rule (owner_type, customer_id, scope, target, discount, start_date, end_date, priority, note, updated_by, kind)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
+			r.OwnerType, r.CustomerID, r.Scope, r.Target, r.Discount.Fixed(4), r.StartDate, nullStr(r.EndDate), r.Priority, r.Note, actor, r.Kind).Scan(&r.ID)
 		if err != nil {
 			return nil, fmt.Errorf("保存折扣规则失败: %w", err)
 		}
@@ -477,8 +525,8 @@ func saveMMRuleTx(tx *sql.Tx, in MMRuleInput, actor string, existing *[]MMRule) 
 		}
 		before = mmRuleAudit(old[0])
 		if _, err := tx.Exec(`UPDATE mm_discount_rule SET scope=$2, target=$3, discount=$4, start_date=$5, end_date=$6, priority=$7, note=$8,
-			updated_at=now(), updated_by=$9 WHERE id=$1`,
-			r.ID, r.Scope, r.Target, r.Discount.Fixed(4), r.StartDate, nullStr(r.EndDate), r.Priority, r.Note, actor); err != nil {
+			updated_at=now(), updated_by=$9, kind=$10 WHERE id=$1`,
+			r.ID, r.Scope, r.Target, r.Discount.Fixed(4), r.StartDate, nullStr(r.EndDate), r.Priority, r.Note, actor, r.Kind); err != nil {
 			return nil, fmt.Errorf("保存折扣规则失败: %w", err)
 		}
 		if err := mmAudit(tx, actor, "rule.update", fmt.Sprintf("rule#%d", r.ID), before, mmRuleAudit(r)); err != nil {
@@ -504,7 +552,7 @@ func nullStr(s string) interface{} {
 
 func mmRuleAudit(r MMRule) map[string]interface{} {
 	return map[string]interface{}{
-		"ownerType": r.OwnerType, "customerId": r.CustomerID, "scope": r.Scope, "target": r.Target,
+		"ownerType": r.OwnerType, "customerId": r.CustomerID, "scope": r.Scope, "kind": r.Kind, "target": r.Target,
 		"discount": r.Discount.Fixed(4), "startDate": r.StartDate, "endDate": r.EndDate, "priority": r.Priority, "note": r.Note,
 	}
 }
@@ -577,7 +625,7 @@ func SaveMMRulesBatch(cfg PGConfig, inputs []MMRuleInput, actor string) ([]MMRul
 }
 
 // SaveMMSeriesRules 按系列批量设置：给该系列下全部模型各建一条模型级规则。
-func SaveMMSeriesRules(cfg PGConfig, ownerType string, customerID int64, seriesCode, discount, start, end, note, actor string) ([]MMRule, error) {
+func SaveMMSeriesRules(cfg PGConfig, ownerType string, customerID int64, seriesCode, kind, discount, start, end, note, actor string) ([]MMRule, error) {
 	db, err := mmOpen(cfg)
 	if err != nil {
 		return nil, err
@@ -595,7 +643,7 @@ func SaveMMSeriesRules(cfg PGConfig, ownerType string, customerID int64, seriesC
 			db.Close()
 			return nil, err
 		}
-		inputs = append(inputs, MMRuleInput{OwnerType: ownerType, CustomerID: customerID, Scope: MMScopeModel, Target: m,
+		inputs = append(inputs, MMRuleInput{OwnerType: ownerType, CustomerID: customerID, Scope: MMScopeModel, Kind: kind, Target: m,
 			Discount: discount, StartDate: start, EndDate: end, Note: note})
 	}
 	rows.Close()
@@ -726,7 +774,7 @@ func CopyMMRulesToNextMonth(cfg PGConfig, ownerType string, customerID int64, mo
 		if err1 != nil || err2 != nil {
 			return nil, fmt.Errorf("平移规则 #%d 的日期失败", r.ID)
 		}
-		in := MMRuleInput{OwnerType: r.OwnerType, CustomerID: r.CustomerID, Scope: r.Scope, Target: r.Target,
+		in := MMRuleInput{OwnerType: r.OwnerType, CustomerID: r.CustomerID, Scope: r.Scope, Kind: r.Kind, Target: r.Target,
 			Discount: r.Discount.Fixed(4), StartDate: ns, EndDate: ne, Note: r.Note}
 		cand, err := mmNormalizeRule(in)
 		if err != nil {
@@ -824,7 +872,7 @@ func copyMMRules(cfg PGConfig, kind, srcOwner string, srcCustomer, dstCustomer i
 		if r.OwnerType == MMOwnerOfficial && scope == MMScopeDefault {
 			continue
 		}
-		in := MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: dstCustomer, Scope: scope, Target: r.Target,
+		in := MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: dstCustomer, Scope: scope, Kind: r.Kind, Target: r.Target,
 			Discount: disc.Fixed(4), StartDate: r.StartDate, EndDate: r.EndDate, Note: r.Note}
 		cand, err := mmNormalizeRule(in)
 		if err != nil {

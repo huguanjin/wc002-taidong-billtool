@@ -1,6 +1,7 @@
 package billing
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/xuri/excelize/v2"
 )
 
 // ---------- 规则引擎：优先级、跨日生效、冲突 ----------
@@ -80,6 +82,107 @@ func TestMMRuleSamePriorityLaterStartWins(t *testing.T) {
 		rule(2, MMOwnerCustomer, 7, MMScopeSeries, "M3", "0.75", "2026-06-01", ""), // 数据层已拒绝重叠，这里只验证引擎的同值取晚者
 	})
 	assert.Equal(t, int64(2), rs.Match(MMOwnerCustomer, 7, "2026-11-01", "m", "M3").ID)
+}
+
+func TestMMOverrideRuleBeatsBaseAndCoexistsWithIt(t *testing.T) {
+	base := rule(1, MMOwnerCustomer, 7, MMScopeSeries, "M3", "0.80", MMRuleOpenStart, "")
+	base.Kind = MMKindBase
+	base.Priority = MMRulePriority(MMKindBase, MMScopeSeries)
+	ov := rule(2, MMOwnerCustomer, 7, MMScopeSeries, "M3", "0.60", "2026-11-20", "2026-11-22")
+	ov.Kind = MMKindOverride
+	ov.Priority = MMRulePriority(MMKindOverride, MMScopeSeries)
+	modelBase := rule(3, MMOwnerCustomer, 7, MMScopeModel, "m1", "0.70", MMRuleOpenStart, "")
+	modelBase.Priority = MMRulePriority(MMKindBase, MMScopeModel)
+
+	// 子规则与总折扣区间重叠不算冲突；子规则之间重叠才算。
+	assert.Nil(t, MMFindRuleConflict([]MMRule{base}, ov))
+	ov2 := ov
+	ov2.ID, ov2.StartDate, ov2.EndDate = 0, "2026-11-22", "2026-11-25"
+	assert.NotNil(t, MMFindRuleConflict([]MMRule{base, ov}, ov2))
+
+	rs := NewMMRuleSet([]MMRule{base, ov, modelBase})
+	assert.Equal(t, "0.8", rs.Match(MMOwnerCustomer, 7, "2026-11-19", "x", "M3").Discount.Trim(4), "子规则之前走总折扣")
+	assert.Equal(t, "0.6", rs.Match(MMOwnerCustomer, 7, "2026-11-20", "x", "M3").Discount.Trim(4))
+	assert.Equal(t, "0.6", rs.Match(MMOwnerCustomer, 7, "2026-11-22", "x", "M3").Discount.Trim(4))
+	assert.Equal(t, "0.8", rs.Match(MMOwnerCustomer, 7, "2026-11-23", "x", "M3").Discount.Trim(4), "子规则结束后总折扣自然恢复")
+	// 子规则高于任何总折扣，包括更细的模型级总折扣。
+	assert.Equal(t, "0.6", rs.Match(MMOwnerCustomer, 7, "2026-11-21", "m1", "M3").Discount.Trim(4))
+	assert.Equal(t, "0.7", rs.Match(MMOwnerCustomer, 7, "2026-11-25", "m1", "M3").Discount.Trim(4))
+}
+
+func TestMMNormalizeRuleOpenStartAndOverrideRequiresDates(t *testing.T) {
+	in := MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: 1, Scope: MMScopeSeries, Target: "H3", Discount: "0.8"}
+	r, err := mmNormalizeRule(in)
+	require.NoError(t, err, "总折扣不填开始日期应该可以")
+	assert.Equal(t, MMRuleOpenStart, r.StartDate)
+	assert.Equal(t, MMKindBase, r.Kind)
+	assert.Equal(t, "长期有效", mmRuleRangeText(r))
+	assert.True(t, r.ActiveOn("2020-01-01"))
+
+	in.Kind = MMKindOverride
+	_, err = mmNormalizeRule(in)
+	assert.ErrorContains(t, err, "子规则")
+	in.StartDate, in.EndDate = "2026-11-20", "2026-11-22"
+	r, err = mmNormalizeRule(in)
+	require.NoError(t, err)
+	assert.Equal(t, 120, r.Priority)
+}
+
+func TestMMAcceptanceOverrideInNovember(t *testing.T) {
+	fx := loadNovFixture(t)
+	ov := rule(7, MMOwnerCustomer, 1, MMScopeSeries, "M3", "0.60", "2026-11-20", "2026-11-22")
+	ov.Kind, ov.Priority = MMKindOverride, MMRulePriority(MMKindOverride, MMScopeSeries)
+	p, err := MMComputeBill(fx.input(append(shuyanRules(), ov)))
+	require.NoError(t, err)
+	in, out := 0, 0
+	for _, l := range p.Lines {
+		if l.SeriesCode != "M3" {
+			continue
+		}
+		if l.BizDate >= "2026-11-20" && l.BizDate <= "2026-11-22" {
+			in++
+			assert.Equal(t, "0.6", l.Q.Trim(4), l.BizDate)
+		} else {
+			out++
+			assert.Equal(t, "0.8", l.Q.Trim(4), l.BizDate)
+		}
+	}
+	assert.Greater(t, in, 0)
+	assert.Greater(t, out, 0)
+}
+
+func TestMMCustomerWithoutSettleCurrencyKeepsOriginalCurrencies(t *testing.T) {
+	fx := loadNovFixture(t)
+	in := fx.input(shuyanRules())
+	in.Customer = MMCustomer{ID: 1, Name: "数眼"} // 不指定结算币种、不配汇率
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+	assert.True(t, p.CanIssue, "没有币种约定就不需要汇率：%+v", checkByCode(p, "fx"))
+	cn, os_ := accountOf(p, MMAccountCN), accountOf(p, MMAccountOS)
+	assert.Equal(t, "CNY", cn.SettleCurrency)
+	assert.Equal(t, "USD", os_.SettleCurrency)
+	assert.Empty(t, os_.FxRate)
+	assert.Equal(t, "156006.8647", cn.SettleTotal.Fixed(4))
+	assert.Equal(t, "15756.1290", os_.SettleTotal.Fixed(4))
+
+	data, err := MMBuildCustomerWorkbook(buildBatchFromPreview(t, p, in.Customer))
+	require.NoError(t, err)
+	f, err := excelize.OpenReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"按Key汇总", "国内明细", "海外明细"}, f.GetSheetList())
+	rows, err := f.GetRows("海外明细")
+	require.NoError(t, err)
+	assert.Len(t, rows[0], 12, "没有折算就没有汇率列")
+}
+
+func TestMMCustomerSettleCurrencyUSDConvertsDomesticOnly(t *testing.T) {
+	fx := loadNovFixture(t)
+	in := fx.input(shuyanRules())
+	in.Customer = MMCustomer{ID: 1, Name: "数眼", Currency: "USD", FxRate: "0.14"}
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+	assert.Empty(t, accountOf(p, MMAccountOS).FxRate, "海外已是 USD，不折算")
+	assert.Equal(t, "0.14", accountOf(p, MMAccountCN).FxRate)
 }
 
 func TestMMRuleConflictDetection(t *testing.T) {

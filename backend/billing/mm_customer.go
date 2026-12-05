@@ -14,7 +14,7 @@ import (
 type MMCustomer struct {
 	ID        int64   `json:"id"`
 	Name      string  `json:"name"`
-	Currency  string  `json:"currency"` // 结算币种 CNY / USD
+	Currency  string  `json:"currency"` // 结算币种 CNY / USD；空 = 不指定，国内 CNY、海外 USD 各按原币种结算
 	FxRate    string  `json:"fxRate"`   // 账单币种≠结算币种时的汇率：1 单位外币 = FxRate 单位结算币种
 	Status    string  `json:"status"`
 	Note      string  `json:"note"`
@@ -106,28 +106,28 @@ func UpsertMMCustomer(cfg PGConfig, in MMCustomerInput, actor string) (*MMCustom
 	in.Name = strings.TrimSpace(in.Name)
 	in.Note = strings.TrimSpace(in.Note)
 	in.Currency = strings.ToUpper(strings.TrimSpace(in.Currency))
-	if in.Currency == "" {
-		in.Currency = "CNY"
-	}
 	if in.Status == "" {
 		in.Status = "active"
 	}
 	if in.Name == "" {
 		return nil, fmt.Errorf("客户名称不能为空")
 	}
-	if in.Currency != "CNY" && in.Currency != "USD" {
-		return nil, fmt.Errorf("结算币种只能是 CNY 或 USD")
+	if in.Currency != "" && in.Currency != "CNY" && in.Currency != "USD" {
+		return nil, fmt.Errorf("结算币种只能是 CNY 或 USD，或留空（国内、海外各按原币种结算）")
 	}
 	if in.Status != "active" && in.Status != "disabled" {
 		return nil, fmt.Errorf("客户状态不合法")
 	}
 	var fx *MMDec
-	if s := strings.TrimSpace(in.FxRate); s != "" {
+	if s := strings.TrimSpace(in.FxRate); s != "" && in.Currency != "" {
 		d, err := ParseMMDec(s)
 		if err != nil || d.Sign() <= 0 {
 			return nil, fmt.Errorf("汇率必须是大于 0 的数字")
 		}
 		fx = &d
+	}
+	if in.Currency == "" {
+		in.FxRate = "" // 不指定结算币种就没有折算，汇率不留
 	}
 
 	db, err := mmOpen(cfg)
@@ -141,8 +141,8 @@ func UpsertMMCustomer(cfg PGConfig, in MMCustomerInput, actor string) (*MMCustom
 	}
 	defer tx.Rollback()
 
-	// 汇率：只要该客户名下的 Key 有币种≠结算币种的消费，就必须配汇率，否则出账时无法折算。
-	if in.ID > 0 && fx == nil {
+	// 汇率：指定了结算币种时，名下 Key 若有币种≠结算币种的消费，就必须配汇率，否则出账时无法折算。
+	if in.ID > 0 && fx == nil && in.Currency != "" {
 		var foreign int
 		if err := tx.QueryRow(`
 			SELECT COUNT(*) FROM mm_customer_key ck
