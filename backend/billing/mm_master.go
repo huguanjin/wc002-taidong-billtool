@@ -84,8 +84,9 @@ func listMMKeys(db *sql.DB, f MMKeyFilter) ([]MMKey, error) {
 		args = append(args, v)
 		where = append(where, strings.ReplaceAll(cond, "?", fmt.Sprintf("$%d", len(args))))
 	}
-	if q := strings.TrimSpace(f.Query); q != "" {
-		args = append(args, "%"+q+"%")
+	// 多个关键字（空格分隔）需同时命中：Key ID、现名或任一曾用名里包含即可，不区分大小写。
+	for _, tok := range strings.Fields(f.Query) {
+		args = append(args, "%"+tok+"%")
 		n := len(args)
 		where = append(where, fmt.Sprintf(`(k.key_id ILIKE $%d OR k.latest_name ILIKE $%d OR EXISTS (SELECT 1 FROM mm_key_alias a WHERE a.key_id=k.key_id AND a.name ILIKE $%d))`, n, n, n))
 	}

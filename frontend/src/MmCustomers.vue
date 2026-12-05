@@ -92,16 +92,29 @@ const bindError = ref('')
 const bindMsg = ref('')
 const searchQ = ref('')
 const searchResult = ref([])
+const searched = ref('') // 最近一次实际查询用的关键字，用来在无结果时给出明确提示
 const pasteText = ref('')
+let searchSeq = 0
+let searchTimer = null
 
 async function searchKeys() {
   bindError.value = ''
+  const kw = searchQ.value.trim()
+  const seq = ++searchSeq
   try {
-    const data = await mmApi('/api/mm/keys' + mmQuery({ q: searchQ.value.trim(), limit: 50 }), undefined, unauth)
+    const data = await mmApi('/api/mm/keys' + mmQuery({ q: kw, limit: 50 }), undefined, unauth)
+    if (seq !== searchSeq) return // 已有更新的查询，丢弃过期结果
     searchResult.value = data.keys || []
+    searched.value = kw
   } catch (err) {
     bindError.value = '搜索失败：' + err.message
   }
+}
+
+// 边输入边搜（防抖），不用每次都点「搜索」。
+function onSearchInput() {
+  clearTimeout(searchTimer)
+  searchTimer = setTimeout(searchKeys, 250)
 }
 
 function describeBind(result) {
@@ -251,9 +264,12 @@ defineExpose({ loadCustomers })
 
       <h3 style="margin-top: 16px">绑定 Key</h3>
       <div class="mm-toolbar">
-        <input v-model="searchQ" type="text" class="mm-input" placeholder="搜索 Key ID / 名称" @keyup.enter="searchKeys" />
+        <input v-model="searchQ" type="text" class="mm-input" placeholder="搜索 Key ID / 名称（空格分隔多个关键字）" style="width: 280px" @input="onSearchInput" @keyup.enter="searchKeys" />
         <button type="button" class="mm-btn" @click="searchKeys">搜索</button>
       </div>
+      <span class="mm-hint" v-if="searchResult.length === 0">
+        {{ searched ? `没有找到包含「${searched}」的 Key（需要是名称或 Key ID 中连续出现的字符，如 Dataeyes 搜 data 可以，搜 date 不行）` : '还没有 Key 主数据，请先导入官方账单。' }}
+      </span>
       <div class="mm-scroll" v-if="searchResult.length > 0">
         <table class="mm-table">
           <thead>
