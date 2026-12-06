@@ -56,7 +56,7 @@ const menu = [
       { page: 'mmOfficial', label: '模型折扣维护' },
       { page: 'mmCustDisc', label: '客户折扣管理' },
       { page: 'mmBills', label: '客户账单出具' },
-      { page: 'mmRecon', label: '盈亏核算（官方对账）' },
+      { page: 'mmRecon', label: '官方补偿 / 盈亏核算' },
     ],
   },
 ]

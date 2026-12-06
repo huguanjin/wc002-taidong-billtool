@@ -123,6 +123,7 @@ func registerMMRoutes(mux *http.ServeMux) {
 	// 盈亏核算（官方对账）
 	reg("/api/mm/recon", http.MethodPost, mmRecon)
 	reg("/api/mm/recon/export", http.MethodPost, mmReconExport)
+	reg("/api/mm/recon/export-official", http.MethodPost, mmReconExportOfficial)
 	reg("/api/mm/audit", http.MethodGet, mmAuditList)
 }
 
@@ -939,13 +940,17 @@ func mmReconCompute(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig
 	return rec
 }
 
-// mmRecon 盈亏核算：整个账期的承诺价、券后、客户结算、毛利，以及官方还应补偿多少。仅内部。
+// mmRecon 官方补偿与盈亏核算：整个账期按官方折扣应付多少、账单实际收了多少、官方还应补偿多少（只依赖官方账单与官方折扣），
+// 附带客户结算与毛利。仅内部。
 func mmRecon(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
 	rec := mmReconCompute(w, r, cfg)
 	if rec == nil {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"recon": rec, "summaryText": billing.MMReconText(rec)})
+	// 补偿说明给两份：默认每个账户最多列 15 项明细，另一份列全，页面上勾选切换。
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"recon": rec, "summaryText": billing.MMReconText(rec, false), "summaryTextFull": billing.MMReconText(rec, true),
+	})
 }
 
 func mmReconExport(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
@@ -959,6 +964,26 @@ func mmReconExport(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig)
 		return
 	}
 	name := billing.MMReconExportName(rec)
+	jobID, _, err := mmRegisterDownload(data, name)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"fileName": name, "downloadUrl": "/api/download/" + jobID + "/mm"})
+}
+
+// mmReconExportOfficial 导出发给官方的补偿明细表：只有官方口径，不含客户、客户折扣与毛利。
+func mmReconExportOfficial(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
+	rec := mmReconCompute(w, r, cfg)
+	if rec == nil {
+		return
+	}
+	data, err := billing.MMBuildCompensationWorkbook(rec)
+	if err != nil {
+		httpError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	name := billing.MMCompensationExportName(rec)
 	jobID, _, err := mmRegisterDownload(data, name)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, err.Error())

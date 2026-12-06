@@ -478,17 +478,34 @@ func TestMMReconPromisedVsBilledAndCompensation(t *testing.T) {
 	g := a.Gaps[0]
 	assert.Equal(t, []interface{}{keyA, "0.78", "1.0000", 1, "100.0000", "22.0000", "2026-11-01", "2026-11-01", "2026-11-02"},
 		[]interface{}{g.KeyID, g.Promised, g.ActualRate, g.Rows, g.List.Fixed(4), g.Gap.Fixed(4), g.First, g.Last, g.EffectiveFrom})
-	assert.Contains(t, strings.Join(r.Warnings, "\n"), "1 个 Key")
+	assert.Empty(t, r.Warnings, "Key 没绑定客户不影响官方补偿，不算警告")
+	require.Len(t, a.MarginNotes, 1)
+	assert.Contains(t, a.MarginNotes[0], "1 个 Key")
 
-	text := MMReconText(r)
+	text := MMReconText(r, false)
 	assert.Contains(t, text, "券后比承诺价高 14.0000")
 	assert.Contains(t, text, "已多补 1.0000 CNY")
+	assert.Contains(t, text, "- Dataeyes（Key "+keyA+"）｜ MiniMax-M3-512k：承诺 0.78，实际 1.0000，2026-11-01 ~ 2026-11-01 共 1 行")
+	for _, w := range []string{"数眼", "客户", "毛利", "160.0000"} {
+		assert.NotContains(t, text, w, "发给官方的说明里不带客户与毛利")
+	}
+	assert.Equal(t, text, MMReconText(r, true), "明细不超过上限时两份一样")
 
 	// 没有调账的月份：多收的 14 全额待补。
 	in.Lines = in.Lines[:3]
 	r2 := MMComputeRecon(in)
 	assert.Equal(t, "14.0000", r2.Accounts[0].Outstanding.Fixed(4))
-	assert.Contains(t, MMReconText(r2), "仍需补偿 14.0000 CNY")
+	assert.Contains(t, MMReconText(r2, false), "券后比承诺价高 14.0000；需补偿 14.0000 CNY。")
+
+	// 官方折扣一条都没配、也没有任何客户：照样能算，只是提示哪些模型没配。
+	in.Rules, in.KeyOwner = NewMMRuleSet(nil), map[string]int64{}
+	r3 := MMComputeRecon(in)
+	assert.Equal(t, "250.0000", r3.Accounts[0].Promised.Fixed(4), "没配官方折扣按原价计")
+	assert.Equal(t, "-41.0000", r3.Accounts[0].Outstanding.Fixed(4))
+	require.Len(t, r3.Warnings, 1)
+	assert.Contains(t, r3.Warnings[0], "国内账户有 1 个模型（3 行，结算原价 250.0000）没有配置官方折扣")
+	assert.Contains(t, r3.Warnings[0], "MiniMax-M3-512k")
+	assert.Contains(t, MMReconText(r3, false), "券后比承诺价低 41.0000；本期无需补偿。")
 
 	// 导出：明细的承诺金额 / 客户结算 / 差额 / 毛利是公式，且带缓存值。
 	data, err := MMBuildReconWorkbook(r)
@@ -519,6 +536,53 @@ func TestMMReconPromisedVsBilledAndCompensation(t *testing.T) {
 	assert.Equal(t, "未归属", v)
 	_, v = cell("总览", "P5")
 	assert.Equal(t, "-1", v, "总览：官方仍应补偿")
+
+	// 发给官方的补偿明细表：只有官方口径。汇总引用明细合计，明细的承诺价与差额是逐行公式。
+	data, err = MMBuildCompensationWorkbook(r)
+	require.NoError(t, err)
+	of, err := excelize.OpenReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer of.Close()
+	assert.Equal(t, []string{"补偿汇总", "折扣未生效明细", "国内明细"}, of.GetSheetList())
+	assert.Equal(t, "MiniMax折扣补偿明细_2026-11.xlsx", MMCompensationExportName(r))
+	ocell := func(sheet, c string) [2]string {
+		fm, err := of.GetCellFormula(sheet, c)
+		require.NoError(t, err)
+		v, err := of.GetCellValue(sheet, c, raw)
+		require.NoError(t, err)
+		return [2]string{fm, v}
+	}
+	for c, want := range map[string][2]string{
+		"M5": {"J5-L5", "100"}, "O5": {"I5*N5", "78"}, "P5": {"M5-O5", "22"}, "Q5": {"", "折扣未生效"},
+		"M6": {"J6-L6", "70"}, "P6": {"M6-O6", "-8"}, "Q6": {"", ""},
+		"B7": {"", keyB}, "O7": {"I7*N7", "39"}, // 没绑定客户的 Key 照样在：官方补偿与客户无关
+		"I8": {"SUM(I5:I7)", "250"}, "M8": {"SUM(M5:M7)", "209"}, "O8": {"SUM(O5:O7)", "195"}, "P8": {"SUM(P5:P7)", "14"},
+		"B11": {"", "未归属"}, "M11": {"J11-L11", "-15"}, "Q11": {"", "账户级调账"}, "M12": {"SUM(M11:M11)", "-15"},
+	} {
+		assert.Equal(t, want, ocell("国内明细", c), c)
+	}
+	for c, want := range map[string][2]string{
+		"D5": {"'国内明细'!I8", "250"}, "E5": {"'国内明细'!O8", "195"}, "H5": {"'国内明细'!M8", "209"},
+		"I5": {"H5-E5", "14"}, "J5": {"'国内明细'!M12", "-15"}, "K5": {"I5+J5", "-1"},
+	} {
+		assert.Equal(t, want, ocell("补偿汇总", c), c)
+	}
+	// 整本文件里不能出现客户名称、客户折扣、客户结算、毛利，也不出现内部对「达夫」的称呼。
+	for _, sheet := range of.GetSheetList() {
+		rows, err := of.GetRows(sheet)
+		require.NoError(t, err)
+		for ri, row := range rows {
+			for _, c := range row {
+				for _, w := range []string{"数眼", "客户", "毛利", "达夫", "内部"} {
+					assert.NotContains(t, c, w, "%s 第 %d 行", sheet, ri+1)
+				}
+				assert.NotEqual(t, "160", c, "%s 第 %d 行：客户结算金额不该出现", sheet, ri+1)
+			}
+		}
+	}
+	grows, err := of.GetRows("折扣未生效明细")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"国内", "Dataeyes", keyA, "MiniMax-M3-512k", "0.78", "1.0000", "1", "100.0000", "22.0000", "2026-11-01 ~ 2026-11-01", "2026-11-02"}, grows[4])
 }
 
 // 金额极小的行，账单按 4 位小数舍入后「折后 ÷ 原价」会失真，不能当成折扣没生效。
@@ -588,6 +652,28 @@ func TestMMBillOverviewMismatchNeedsConfirmNotBlock(t *testing.T) {
 	p, err = MMComputeBill(in)
 	require.NoError(t, err)
 	assert.True(t, checkByCode(p, "overview").Passed)
+}
+
+// 补偿说明默认每个账户最多列 15 项明细，其余给出项数与金额合计；勾选「列出全部」时一项不落。
+func TestMMReconTextTruncatesLongGapList(t *testing.T) {
+	in := MMReconInput{PeriodStart: "2026-11-01", PeriodEnd: "2026-11-30",
+		KeyOwner: map[string]int64{}, OwnerNames: map[int64]string{}, KeyNames: map[string]string{}, ModelSeries: map[string]string{},
+		Rules: NewMMRuleSet([]MMRule{rule(1, MMOwnerOfficial, 0, MMScopeDefault, "", "0.5", "2026-01-01", "")})}
+	for i := 1; i <= 17; i++ {
+		amt := MMDecFromInt(int64(i * 10))
+		in.Lines = append(in.Lines, MMLine{ID: int64(i), BizDate: "2026-11-05", KeyID: keyDataeyes, KeyNameRaw: "Dataeyes",
+			Model: fmt.Sprintf("model-%02d", i), List: amt, Disc: amt, Account: MMAccountCN, Currency: "CNY"})
+	}
+	r := MMComputeRecon(in)
+	require.Len(t, r.Accounts[0].Gaps, 17)
+	short, full := MMReconText(r, false), MMReconText(r, true)
+	assert.Equal(t, mmReconTextMaxItems, strings.Count(short, "    - "))
+	assert.Contains(t, short, "……另有 2 项未列出，折扣差合计 15.0000", "最小的两项：10×0.5 + 20×0.5")
+	assert.NotContains(t, short, "model-01：")
+	assert.Equal(t, 17, strings.Count(full, "    - "))
+	assert.NotContains(t, full, "未列出")
+	assert.Contains(t, full, "model-01：")
+	assert.Contains(t, short, "需补偿 765.0000 CNY")
 }
 
 func TestMMRuleConflictDetection(t *testing.T) {

@@ -193,6 +193,11 @@ func mmReconOverviewSheet(f *excelize.File, st *mmBillStyles, r *MMRecon, sheet,
 		"官方仍应补偿 = 券后超承诺价 + 账户级调账；正数 = 还欠我们，负数 = 已多补（调账可能对应往期费用，跨月累计看更准）。",
 	}
 	notes = append(notes, r.Warnings...)
+	for _, a := range r.Accounts {
+		for _, n := range a.MarginNotes {
+			notes = append(notes, a.AccountLabel+"账户"+n)
+		}
+	}
 	for i, n := range notes {
 		style := st.note
 		if i == 0 {

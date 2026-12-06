@@ -1,10 +1,12 @@
 <script setup>
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import './mm.css'
 import { copyText, selectElementText } from './clipboard'
 import { groupDigits, mmPost, prevMonth } from './mmApi'
 
-// 盈亏核算（官方对账，仅内部）：整个账期的承诺价、券后、客户结算、毛利，以及官方还应补偿多少。
+// 官方补偿与盈亏核算（仅内部）。
+// 最上面是「应找官方补偿」：按官方折扣应付多少、账单实际收了多少、还差多少，以及一段可直接复制给官方的补偿说明。
+// 这部分只依赖导入的官方账单与官方折扣，不需要绑定客户，也不需要出客户账单。下面才是客户结算与毛利。
 // 金额都是后端给的字符串，这里只展示，不做数值运算。
 
 const emit = defineEmits(['unauthorized'])
@@ -18,7 +20,13 @@ const loading = ref(false)
 const error = ref('')
 const recon = ref(null)
 const summaryText = ref('')
+const summaryTextFull = ref('')
+const textAll = ref(false)
+// 补偿说明默认每个账户最多列 15 项未生效明细；明细更多时可以勾选列全。
+const hasMoreText = computed(() => !!summaryTextFull.value && summaryTextFull.value !== summaryText.value)
+const shownText = computed(() => (textAll.value && hasMoreText.value ? summaryTextFull.value : summaryText.value))
 const exportMsg = ref('')
+const officialMsg = ref('')
 const copyMsg = ref('')
 const summaryEl = ref(null)
 const showAllGaps = ref({})
@@ -36,16 +44,20 @@ function periodBody() {
 async function run() {
   error.value = ''
   exportMsg.value = ''
+  officialMsg.value = ''
   copyMsg.value = ''
   loading.value = true
   try {
     const data = await mmPost('/api/mm/recon', periodBody(), unauth)
     recon.value = data.recon
     summaryText.value = data.summaryText || ''
+    summaryTextFull.value = data.summaryTextFull || ''
+    textAll.value = false
     showAllGaps.value = {}
   } catch (err) {
     recon.value = null
     summaryText.value = ''
+    summaryTextFull.value = ''
     error.value = '核算失败：' + err.message
   } finally {
     loading.value = false
@@ -64,9 +76,22 @@ async function exportXlsx() {
   }
 }
 
+// 发给官方的补偿明细表：只有官方口径，不含客户、客户折扣与毛利。
+async function exportOfficial() {
+  error.value = ''
+  officialMsg.value = ''
+  try {
+    const data = await mmPost('/api/mm/recon/export-official', periodBody(), unauth)
+    officialMsg.value = `已生成「${data.fileName}」`
+    window.location.href = data.downloadUrl
+  } catch (err) {
+    error.value = '导出失败：' + err.message
+  }
+}
+
 async function copySummary() {
   copyMsg.value = ''
-  const r = await copyText(summaryText.value)
+  const r = await copyText(shownText.value)
   if (r === 'ok') copyMsg.value = '已复制'
   else {
     selectElementText(summaryEl.value)
@@ -93,6 +118,11 @@ function outstandingLabel(acc) {
   return '官方已补齐'
 }
 
+function outstandingText(acc) {
+  const label = outstandingLabel(acc)
+  return label === '官方已补齐' ? label : `${label} ${absText(acc.outstanding)} ${acc.currency}`
+}
+
 function shownGaps(acc) {
   const gaps = acc.gaps || []
   return showAllGaps.value[acc.account] ? gaps : gaps.slice(0, GAP_PREVIEW)
@@ -113,24 +143,76 @@ function toggleGaps(acc) {
           <input v-model="periodStart" type="date" class="mm-input" /> ~ <input v-model="periodEnd" type="date" class="mm-input" />
         </span>
         <button type="button" class="mm-btn-primary" :disabled="loading" @click="run">{{ loading ? '核算中…' : '核算' }}</button>
-        <button type="button" class="mm-btn" :disabled="!recon" @click="exportXlsx">导出盈亏核算 xlsx</button>
+        <button type="button" class="mm-btn" :disabled="!recon" @click="exportXlsx">导出盈亏核算 xlsx（内部）</button>
         <span class="mm-ok" v-if="exportMsg">{{ exportMsg }}</span>
       </div>
       <span class="mm-hint">
-        仅内部使用，含成本与毛利。达夫承诺价 = 结算原价 × 官方折扣；券后 = 折后金额 − 已抵扣代金券；
-        官方仍应补偿 = 券后 − 承诺价 + 账户级调账。账户级调账可能补的是往期费用（如 7 月的调账对应 6 月），单月会有错位，跨月请用「区间累计」。
+        每月算一次应找官方补多少：只要导入了当月官方账单、维护好官方折扣即可，不需要绑定客户，也不用出客户账单。
+        按官方折扣应付（承诺价）= 结算原价 × 官方折扣；券后 = 折后金额 − 已抵扣代金券；应补偿 = 券后 − 承诺价 + 账户级调账。
+        账户级调账可能补的是往期费用（如 7 月的调账对应 6 月），单月会有错位，跨月请用「区间累计」。
+        要发给官方请用下面的「导出补偿明细 xlsx」；「导出盈亏核算 xlsx（内部）」含客户与毛利，不要外发。
       </span>
       <p class="mm-error" v-if="error">{{ error }}</p>
     </div>
 
     <template v-if="recon">
-      <div class="mm-card" v-if="(recon.warnings || []).length > 0">
-        <h3>需要留意</h3>
-        <div class="mm-warn" v-for="(warnText, warnIdx) in recon.warnings" :key="'w' + warnIdx">⚠ {{ warnText }}</div>
+      <div class="mm-card">
+        <h3>应找官方补偿　{{ recon.periodStart }} 至 {{ recon.periodEnd }}</h3>
+        <div class="mm-scroll">
+          <table class="mm-table">
+            <thead>
+              <tr>
+                <th>账户</th>
+                <th class="num">结算原价</th>
+                <th class="num">按官方折扣应付</th>
+                <th class="num">账单折后金额</th>
+                <th class="num">已抵扣代金券</th>
+                <th class="num">券后（账单实收）</th>
+                <th class="num">券后 − 应付</th>
+                <th class="num">账户级调账</th>
+                <th>结论</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="sumAcc in recon.accounts || []" :key="'s' + sumAcc.account">
+                <td>{{ sumAcc.accountLabel }}（{{ sumAcc.currency }}）</td>
+                <td class="num">{{ groupDigits(sumAcc.list) }}</td>
+                <td class="num">{{ groupDigits(sumAcc.promised) }}</td>
+                <td class="num">{{ groupDigits(sumAcc.disc) }}</td>
+                <td class="num">{{ groupDigits(sumAcc.voucher) }}</td>
+                <td class="num">{{ groupDigits(sumAcc.net) }}</td>
+                <td class="num">{{ groupDigits(sumAcc.overPromise) }}</td>
+                <td class="num">{{ groupDigits(sumAcc.adjustAmount) }}</td>
+                <td>
+                  <span class="mm-badge" :class="isPos(sumAcc.outstanding) ? 'bad' : 'ok'">
+                    {{ outstandingText(sumAcc) }}
+                  </span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="mm-warn" v-for="(warnText, warnIdx) in recon.warnings || []" :key="'w' + warnIdx">⚠ {{ warnText }}</div>
+
+        <template v-if="summaryText">
+          <h3 style="margin-top: 14px">补偿说明（可直接复制发给官方）</h3>
+          <div ref="summaryEl" class="mm-pre">{{ shownText }}</div>
+          <div class="mm-toolbar" style="margin-top: 8px">
+            <button type="button" class="mm-btn-primary" @click="copySummary">复制补偿说明</button>
+            <label v-if="hasMoreText"><input v-model="textAll" type="checkbox" /> 列出全部未生效明细</label>
+            <span class="mm-ok" v-if="copyMsg">{{ copyMsg }}</span>
+            <button type="button" class="mm-btn" @click="exportOfficial">导出补偿明细 xlsx（可发官方）</button>
+            <span class="mm-ok" v-if="officialMsg">{{ officialMsg }}</span>
+          </div>
+          <span class="mm-hint">
+            补偿说明和补偿明细表里只有官方口径（结算原价、承诺折扣、折后金额、代金券、调账），不含客户名称、客户折扣、客户结算与毛利。
+            明细表含汇总、折扣未生效明细和逐行明细，承诺价与差额是公式，官方可以点开核对。
+          </span>
+        </template>
       </div>
 
       <div class="mm-card" v-for="acc in recon.accounts || []" :key="acc.account">
-        <h3>{{ acc.accountLabel }}账户（{{ acc.currency }}）　{{ recon.periodStart }} 至 {{ recon.periodEnd }}</h3>
+        <h3>{{ acc.accountLabel }}账户（{{ acc.currency }}）明细与盈亏　{{ recon.periodStart }} 至 {{ recon.periodEnd }}</h3>
         <div class="mm-stats">
           <div class="mm-stat"><div class="k">结算原价</div><div class="v">{{ groupDigits(acc.list) }}</div></div>
           <div class="mm-stat"><div class="k">达夫承诺价</div><div class="v">{{ groupDigits(acc.promised) }}</div></div>
@@ -160,6 +242,7 @@ function toggleGaps(acc) {
         </span>
 
         <h3 style="margin-top: 14px">分 Key 盈亏</h3>
+        <div class="mm-hint" v-for="(noteText, noteIdx) in acc.marginNotes || []" :key="'n' + noteIdx">{{ noteText }}（只影响客户结算与毛利，不影响官方补偿）</div>
         <div class="mm-scroll">
           <table class="mm-table">
             <thead>
@@ -261,14 +344,6 @@ function toggleGaps(acc) {
         </button>
       </div>
 
-      <div class="mm-card" v-if="summaryText">
-        <h3>对账说明（可复制，发给官方要补偿时用）</h3>
-        <div ref="summaryEl" class="mm-pre">{{ summaryText }}</div>
-        <div class="mm-toolbar" style="margin-top: 8px">
-          <button type="button" class="mm-btn" @click="copySummary">复制说明文本</button>
-          <span class="mm-ok" v-if="copyMsg">{{ copyMsg }}</span>
-        </div>
-      </div>
     </template>
   </div>
 </template>

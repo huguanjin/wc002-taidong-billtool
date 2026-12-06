@@ -20,6 +20,9 @@ import (
 //	券后超承诺价 = N − P（正数 = 官方多收了）
 //	官方仍应补偿 = (N − P) + 账户级调账（调账为负数，冲抵多收的部分）
 //
+// 「官方应补偿多少」只依赖导入的官方账单与官方折扣，不需要绑定客户，也不需要出客户账单；
+// 客户结算与毛利是附带的内部视角，缺客户数据时相关提示放在各账户的 MarginNotes 里，不混进 Warnings。
+//
 // 账户级调账可能对应往期费用（如 7 月的调账补的是 6 月），单月看会有错位，跨月累计看才准。
 
 const mmReconGapTolerance = "0.005" // 实际折扣比承诺折扣高出 0.5 个百分点以上才算「未生效」
@@ -47,6 +50,7 @@ type MMReconLine struct {
 	P            MMDec // 达夫承诺价 = J × O
 	N            MMDec // 券后 = K − M
 	HasOff       bool
+	Gap          bool  // 这一行的实际折扣没到承诺折扣（折扣未生效）
 	Q            MMDec // 客户折扣（仅 Bound）
 	R            MMDec // 客户结算 = J × Q（仅 Bound）
 	HasCust      bool
@@ -126,6 +130,8 @@ type MMReconAccount struct {
 
 	OffUnmatchedRows  int `json:"offUnmatchedRows"`
 	CustUnmatchedRows int `json:"custUnmatchedRows"`
+	// 只影响客户结算 / 毛利的提示（Key 未绑定客户、客户折扣未配置），与官方补偿无关。
+	MarginNotes []string `json:"marginNotes"`
 
 	Keys     []MMReconKey    `json:"keys"`
 	Gaps     []MMReconGap    `json:"gaps"`
@@ -141,7 +147,7 @@ type MMRecon struct {
 	PeriodEnd   string           `json:"periodEnd"`
 	PeriodLabel string           `json:"periodLabel"`
 	Accounts    []MMReconAccount `json:"accounts"`
-	Warnings    []string         `json:"warnings"`
+	Warnings    []string         `json:"warnings"` // 会让「官方应补偿」算不准的问题：官方折扣没配全、缺导入数据、批次重叠
 
 	Lines []MMReconLine `json:"-"`
 }
@@ -174,14 +180,15 @@ func MMComputeRecon(in MMReconInput) *MMRecon {
 	accs := map[string]*MMReconAccount{}
 	keys := map[string]map[string]*MMReconKey{}
 	gaps := map[string]map[string]*gapAgg{}
+	offMiss := map[string]map[string]MMDec{} // 账户 → 没配官方折扣的模型 → 结算原价
 	var order []string
 	acc := func(a, cur string) *MMReconAccount {
 		if s, ok := accs[a]; ok {
 			return s
 		}
 		s := &MMReconAccount{Account: a, AccountLabel: MMAccountLabel(a), Currency: cur,
-			Keys: []MMReconKey{}, Gaps: []MMReconGap{}, Adjusts: []MMReconAdjust{}}
-		accs[a], keys[a], gaps[a] = s, map[string]*MMReconKey{}, map[string]*gapAgg{}
+			Keys: []MMReconKey{}, Gaps: []MMReconGap{}, Adjusts: []MMReconAdjust{}, MarginNotes: []string{}}
+		accs[a], keys[a], gaps[a], offMiss[a] = s, map[string]*MMReconKey{}, map[string]*gapAgg{}, map[string]MMDec{}
 		order = append(order, a)
 		return s
 	}
@@ -221,6 +228,7 @@ func MMComputeRecon(in MMReconInput) *MMRecon {
 		s.Promised = s.Promised.Add(rl.P)
 		if !rl.HasOff && nonZero {
 			s.OffUnmatchedRows++
+			offMiss[l.Account][l.Model] = offMiss[l.Account][l.Model].Add(l.List)
 		}
 		if rl.Bound {
 			s.Settle, s.BoundNet = s.Settle.Add(rl.R), s.BoundNet.Add(n)
@@ -253,6 +261,7 @@ func MMComputeRecon(in MMReconInput) *MMRecon {
 			// 金额极小的行，账单按 4 位小数舍入后算出来的「实际折扣」会失真（原价 0.0018、折后 0.0010 → 0.56），
 			// 所以除了比率超出容差，差额本身也要超过舍入粒度才算。
 			if actual.Sub(rl.O).Cmp(tol) > 0 && l.Disc.Sub(rl.P).Cmp(minGap) > 0 {
+				rl.Gap = true
 				g.g.Rows++
 				g.g.List, g.disc = g.g.List.Add(l.List), g.disc.Add(l.Disc)
 				g.g.Gap = g.g.Gap.Add(l.Disc.Sub(rl.P))
@@ -330,13 +339,30 @@ func MMComputeRecon(in MMReconInput) *MMRecon {
 		})
 
 		if s.OffUnmatchedRows > 0 {
-			out.Warnings = append(out.Warnings, fmt.Sprintf("%s账户有 %d 行没有配置官方折扣，承诺价按原价计，「官方仍应补偿」会偏小，请先到「模型折扣维护」补配", s.AccountLabel, s.OffUnmatchedRows))
+			names := make([]string, 0, len(offMiss[a]))
+			var sum MMDec
+			for m, d := range offMiss[a] {
+				names = append(names, m)
+				sum = sum.Add(d)
+			}
+			sort.Slice(names, func(i, j int) bool {
+				if c := offMiss[a][names[i]].Cmp(offMiss[a][names[j]]); c != 0 {
+					return c > 0
+				}
+				return names[i] < names[j]
+			})
+			shown := strings.Join(names, "、")
+			if len(names) > 12 {
+				shown = strings.Join(names[:12], "、") + " 等"
+			}
+			out.Warnings = append(out.Warnings, fmt.Sprintf("%s账户有 %d 个模型（%d 行，结算原价 %s）没有配置官方折扣，承诺价按原价计，应补偿金额会偏小，请先到「模型折扣维护」补配：%s",
+				s.AccountLabel, len(names), s.OffUnmatchedRows, sum.Fixed(4), shown))
 		}
 		if s.UnboundKeys > 0 {
-			out.Warnings = append(out.Warnings, fmt.Sprintf("%s账户有 %d 个 Key（%d 行，券后 %s）没有绑定客户，不计入客户结算与毛利", s.AccountLabel, s.UnboundKeys, s.UnboundRows, s.UnboundNet.Fixed(4)))
+			s.MarginNotes = append(s.MarginNotes, fmt.Sprintf("有 %d 个 Key（%d 行，券后 %s）没有绑定客户，不计入客户结算与毛利", s.UnboundKeys, s.UnboundRows, s.UnboundNet.Fixed(4)))
 		}
 		if s.CustUnmatchedRows > 0 {
-			out.Warnings = append(out.Warnings, fmt.Sprintf("%s账户有 %d 行没有命中客户折扣，客户结算按原价计", s.AccountLabel, s.CustUnmatchedRows))
+			s.MarginNotes = append(s.MarginNotes, fmt.Sprintf("有 %d 行没有命中客户折扣，客户结算按原价计", s.CustUnmatchedRows))
 		}
 		if missing := mmUncoveredRanges(in.Imports, a, in.PeriodStart, in.PeriodEnd); len(missing) > 0 {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("%s账户缺少 %s 的导入数据", s.AccountLabel, strings.Join(missing, "、")))
@@ -408,10 +434,13 @@ func ComputeMMRecon(cfg PGConfig, start, end string) (*MMRecon, error) {
 	return MMComputeRecon(in), nil
 }
 
-// MMReconText 可复制的对账说明（发给官方 / 达夫总要补偿时用）。
-func MMReconText(r *MMRecon) string {
+const mmReconTextMaxItems = 15
+
+// MMReconText 可复制的补偿说明（发给官方要补偿时用）。只有官方口径：结算原价、承诺折扣、折后、代金券、调账，
+// 不含客户折扣、客户结算与毛利。allItems 为 false 时每个账户最多列 mmReconTextMaxItems 项未生效明细。
+func MMReconText(r *MMRecon, allItems bool) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "【MiniMax 折扣对账】账期：%s 至 %s\n", r.PeriodStart, r.PeriodEnd)
+	fmt.Fprintf(&sb, "【MiniMax 折扣补偿说明】账期：%s 至 %s\n", r.PeriodStart, r.PeriodEnd)
 	for _, a := range r.Accounts {
 		fmt.Fprintf(&sb, "\n■ %s账户（%s）\n", a.AccountLabel, a.Currency)
 		fmt.Fprintf(&sb, "  结算原价 %s，按承诺折扣应付 %s；账单折后 %s，已抵扣代金券 %s，券后 %s。\n",
@@ -419,32 +448,42 @@ func MMReconText(r *MMRecon) string {
 		fmt.Fprintf(&sb, "  券后比承诺价%s %s", mmMoreLess(a.OverPromise), mmMoney(a.OverPromise.Abs()))
 		if a.AdjustRows > 0 {
 			fmt.Fprintf(&sb, "；账单内账户级调账 %s（%d 行）", mmMoney(a.AdjustAmount), a.AdjustRows)
-		}
-		switch a.Outstanding.Sign() {
-		case 1:
-			fmt.Fprintf(&sb, "；冲抵后仍需补偿 %s %s。\n", mmMoney(a.Outstanding), a.Currency)
-		case -1:
-			fmt.Fprintf(&sb, "；冲抵后已多补 %s %s（调账可能对应往期费用）。\n", mmMoney(a.Outstanding.Abs()), a.Currency)
-		default:
-			sb.WriteString("；已补齐。\n")
-		}
-		if len(a.Gaps) > 0 {
-			fmt.Fprintf(&sb, "  折扣未按承诺生效的明细（共 %d 行，结算原价 %s，折扣差 %s）：\n", a.GapRows, mmMoney(a.GapList), mmMoney(a.GapTotal))
-			for i, g := range a.Gaps {
-				if i == 15 {
-					fmt.Fprintf(&sb, "    ……另有 %d 项，见附表\n", len(a.Gaps)-15)
-					break
-				}
-				eff := "账期内一直未生效"
-				if g.EffectiveFrom != "" {
-					eff = g.EffectiveFrom + " 起生效"
-				}
-				fmt.Fprintf(&sb, "    - %s ｜ %s：承诺 %s，实际 %s，%s ~ %s 共 %d 行，原价 %s，折扣差 %s（%s）\n",
-					g.KeyName, g.Model, g.Promised, g.ActualRate, g.First, g.Last, g.Rows, mmMoney(g.List), mmMoney(g.Gap), eff)
+			switch a.Outstanding.Sign() {
+			case 1:
+				fmt.Fprintf(&sb, "；冲抵后仍需补偿 %s %s。\n", mmMoney(a.Outstanding), a.Currency)
+			case -1:
+				fmt.Fprintf(&sb, "；冲抵后已多补 %s %s（调账可能对应往期费用）。\n", mmMoney(a.Outstanding.Abs()), a.Currency)
+			default:
+				sb.WriteString("；已补齐。\n")
 			}
+		} else if a.Outstanding.Sign() > 0 {
+			fmt.Fprintf(&sb, "；需补偿 %s %s。\n", mmMoney(a.Outstanding), a.Currency)
+		} else {
+			sb.WriteString("；本期无需补偿。\n")
+		}
+		if len(a.Gaps) == 0 {
+			continue
+		}
+		fmt.Fprintf(&sb, "  折扣未按承诺生效的明细（共 %d 行，结算原价 %s，折扣差 %s；折扣差 = 折后金额 − 承诺价，未扣代金券）：\n",
+			a.GapRows, mmMoney(a.GapList), mmMoney(a.GapTotal))
+		for i, g := range a.Gaps {
+			if !allItems && i == mmReconTextMaxItems {
+				var rest MMDec
+				for _, x := range a.Gaps[i:] {
+					rest = rest.Add(x.Gap)
+				}
+				fmt.Fprintf(&sb, "    ……另有 %d 项未列出，折扣差合计 %s\n", len(a.Gaps)-i, mmMoney(rest))
+				break
+			}
+			eff := "账期内一直未生效"
+			if g.EffectiveFrom != "" {
+				eff = g.EffectiveFrom + " 起生效"
+			}
+			fmt.Fprintf(&sb, "    - %s（Key %s）｜ %s：承诺 %s，实际 %s，%s ~ %s 共 %d 行，原价 %s，折扣差 %s（%s）\n",
+				g.KeyName, g.KeyID, g.Model, g.Promised, g.ActualRate, g.First, g.Last, g.Rows, mmMoney(g.List), mmMoney(g.Gap), eff)
 		}
 	}
-	sb.WriteString("\n口径：承诺价 = 结算原价 × 承诺折扣；券后 = 折后金额 − 已抵扣代金券；仍需补偿 = 券后 − 承诺价 + 账户级调账。国内（CNY）与海外（USD）分别统计。\n")
+	sb.WriteString("\n口径：承诺价 = 结算原价 × 承诺折扣；券后 = 折后金额 − 已抵扣代金券；需补偿 = 券后 − 承诺价 + 账户级调账（调账为负数，表示已退回）。国内（CNY）与海外（USD）分别统计。\n")
 	return sb.String()
 }
 

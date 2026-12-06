@@ -645,20 +645,29 @@ const reconAcc = (over = {}) => ({
   adjusts: [{ bizDate: '2026-11-30', method: '账单调整', model: '账单调整', amount: '-15.0000' }], ...over,
 })
 await scenario('MiniMax 盈亏核算：调账补过头 → 显示已多补；亏损 Key 标出，未绑定的不算毛利', MmRecon, {
-  recon: { periodStart: '2026-11-01', periodEnd: '2026-11-30', warnings: ['国内账户有 1 个 Key 没有绑定客户'], accounts: [reconAcc()] },
-  summaryText: '【MiniMax 折扣对账】',
+  recon: { periodStart: '2026-11-01', periodEnd: '2026-11-30', warnings: ['国内账户有 2 个模型（5 行，结算原价 9.0000）没有配置官方折扣'],
+    accounts: [reconAcc({ marginNotes: ['有 1 个 Key（1 行，券后 39.0000）没有绑定客户，不计入客户结算与毛利'] })] },
+  summaryText: '【MiniMax 折扣补偿说明】短', summaryTextFull: '【MiniMax 折扣补偿说明】全',
 }, {
-  has: ['官方已多补', '达夫承诺价', '195.0000', '账户级调账（1 行）', '-15.0000', '2026-11-30 账单调整', '亏损', '未绑定', '-6.25%',
-    '折扣未生效', '2026-11-01 ~ 2026-11-01', '2026-11-02', '复制说明文本', '需要留意'],
-  hasNot: ['官方仍应补偿</div>'],
+  has: ['应找官方补偿', '按官方折扣应付', '官方已多补 1.0000 CNY', '达夫承诺价', '195.0000', '账户级调账（1 行）', '-15.0000', '2026-11-30 账单调整',
+    '亏损', '未绑定', '-6.25%', '折扣未生效', '2026-11-01 ~ 2026-11-01', '2026-11-02',
+    '⚠ 国内账户有 2 个模型', '补偿说明（可直接复制发给官方）', '【MiniMax 折扣补偿说明】短', '复制补偿说明', '列出全部未生效明细',
+    '导出补偿明细 xlsx（可发官方）', '导出盈亏核算 xlsx（内部）',
+    '没有绑定客户，不计入客户结算与毛利（只影响客户结算与毛利，不影响官方补偿）'],
+  hasNot: ['官方仍应补偿 ', '【MiniMax 折扣补偿说明】全', '⚠ 有 1 个 Key'],
 })
+await scenario('MiniMax 盈亏核算：勾选后显示全部明细的补偿说明', MmRecon, {
+  recon: { periodStart: '2026-11-01', periodEnd: '2026-11-30', warnings: [], accounts: [reconAcc()] },
+  summaryText: '【MiniMax 折扣补偿说明】短', summaryTextFull: '【MiniMax 折扣补偿说明】全', textAll: true,
+}, { has: ['【MiniMax 折扣补偿说明】全'], hasNot: ['【MiniMax 折扣补偿说明】短'] })
 await scenario('MiniMax 盈亏核算：没补够 → 显示仍应补偿；没有未生效项时给出说明', MmRecon, {
   recon: { periodStart: '2026-11-01', periodEnd: '2026-11-30', warnings: [], accounts: [reconAcc({ outstanding: '14.0000', adjustRows: 0, adjustAmount: '0.0000', adjusts: [], gaps: [] })] },
-}, { has: ['官方仍应补偿', '14.0000', '没有实际折扣高于承诺折扣'], hasNot: ['官方已多补', '需要留意'] })
+  summaryText: '说明', summaryTextFull: '说明',
+}, { has: ['官方仍应补偿 14.0000 CNY', '没有实际折扣高于承诺折扣', '复制补偿说明'], hasNot: ['官方已多补', '⚠', '列出全部未生效明细'] })
 await scenario('MiniMax 盈亏核算：空页面与缺字段不得抛异常', MmRecon, { recon: { accounts: [{ account: 'os', accountLabel: '海外', currency: 'USD' }] } }, {
-  has: ['海外账户（USD）', '官方已补齐'],
+  has: ['海外（USD）', '海外账户（USD）明细与盈亏', '官方已补齐'], hasNot: ['复制补偿说明'],
 })
-await scenario('MiniMax 盈亏核算：未核算时只有工具栏', MmRecon, {}, { has: ['核算', '导出盈亏核算 xlsx'], hasNot: ['分 Key 盈亏'] })
+await scenario('MiniMax 盈亏核算：未核算时只有工具栏', MmRecon, {}, { has: ['核算', '导出盈亏核算 xlsx（内部）', '不需要绑定客户'], hasNot: ['分 Key 盈亏', '应找官方补偿', '导出补偿明细 xlsx（可发官方）'] })
 
 console.log('检查二：App.vue 各状态渲染')
 const App = await loadSfc('App.vue')
