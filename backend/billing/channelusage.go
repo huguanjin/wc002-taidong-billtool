@@ -282,12 +282,12 @@ func CountRowCostReasonsStrict(headers []string, rows [][]string, ratios map[int
 		if hasQuota {
 			delta = ToFloat(cellAt(row, idxQuota))
 		}
-		adjustment := IsTaskQuotaAdjustment(other)
+		logType := ""
+		if hasType {
+			logType = cellAt(row, idxType)
+		}
+		adjustment := IsTaskQuotaAdjustment(other, logType)
 		if adjustment {
-			logType := ""
-			if hasType {
-				logType = cellAt(row, idxType)
-			}
 			d, ok := QuotaAdjustmentDelta(logType, delta)
 			if !ok {
 				continue
@@ -556,12 +556,12 @@ func ObserveChannels(headers []string, rows [][]string) map[int]*ChannelObservat
 		if hasQuota {
 			delta = ToFloat(cellAt(row, idxQuota))
 		}
-		isAdjustment := IsTaskQuotaAdjustment(other)
+		logType := ""
+		if hasType {
+			logType = cellAt(row, idxType)
+		}
+		isAdjustment := IsTaskQuotaAdjustment(other, logType)
 		if isAdjustment {
-			logType := ""
-			if hasType {
-				logType = cellAt(row, idxType)
-			}
 			d, ok := QuotaAdjustmentDelta(logType, delta)
 			if !ok {
 				continue

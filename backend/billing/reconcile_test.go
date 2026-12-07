@@ -4,10 +4,12 @@ import (
 	"encoding/base64"
 	"fmt"
 	"math"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/xuri/excelize/v2"
 )
 
 // b64 把表达式编成日志 other.expr_b64 的形态。
@@ -297,7 +299,8 @@ func TestRowRatioBranchCountsCacheCreation(t *testing.T) {
 	// 无关的数字，那样两边都错也能"通过"。
 	inp := modelRatio * 2
 	listUSD := (prompt*inp + completion*inp*completionRatio + cacheCreation1h*inp*ccRatio1h) / 1_000_000
-	quota := ExprQuota(listUSD, groupRatio)
+	// ExprQuota 的入参是「美金 × 1e6」（表达式结果的量纲），站点额度是整数。
+	quota := math.Round(ExprQuota(listUSD*1_000_000, groupRatio))
 
 	other := fmt.Sprintf(
 		`{"model_ratio":%v,"completion_ratio":%v,"cache_ratio":%v,`+
@@ -450,4 +453,146 @@ func TestDomesticModelSettlesAtGroupRatio(t *testing.T) {
 	// 海外模型不受影响。
 	overseas := &AggRow{Model: "gpt-5.5", GroupRatio: 3.5, BillingMode: BillingModeTieredExpr, BillingExpr: testExprGpt55}
 	assert.InDelta(t, 0.5, overseas.RatioDiscount(), 1e-12)
+}
+
+// TestCacheReadPriceFollowsLogCacheRatio 缓存命中价必须取日志里这一行自己的 cache_ratio。
+//
+// 用的是一条真实日志（claude-opus-5-5，cache_ratio=0.05）：站点扣了 23470 额度 = 0.04694 元。
+// 价表里这个模型只有输入 4 / 输出 20 两个价，账单曾按「输入 × 0.1」把缓存命中价写成 0.4，
+// 而站点实际是 4 × 0.05 = 0.2——这个模型的缓存命中量占全月 token 的四成，
+// 单价差一倍，整张账单因此多出 1219 元。
+func TestCacheReadPriceFollowsLogCacheRatio(t *testing.T) {
+	headers := []string{"model_name", "group", "prompt_tokens", "completion_tokens", "quota", "other"}
+	other := `{"usage_semantic":"anthropic","cache_tokens":189318,"cache_creation_tokens":2885,` +
+		`"cache_creation_tokens_5m":2885,"cache_creation_tokens_1h":0,"cache_ratio":0.05,` +
+		`"cache_creation_ratio":1.25,"model_ratio":2,"completion_ratio":5,"group_ratio":0.7,"model_price":-1}`
+	rows := [][]string{{"claude-opus-5-5", "ClaudeCode", "2", "738", "23470", other}}
+
+	// 价表与生产一致：只有输入/输出两个价，没有任何缓存字段。
+	book := NewPriceBook()
+	book.ByModel["claude-opus-5-5"] = ModelPrice{InputPerM: 4, OutputPerM: 20, Currency: "USD", Source: "db"}
+
+	agg, err := AggregateFromRows(rows, headers, book, 7.0, true, nil, false, nil)
+	require.NoError(t, err)
+	require.Len(t, agg.Rows, 1)
+	a := agg.Rows[0]
+
+	wantUSD := (2*4 + 189318*0.2 + 738*20 + 2885*5) / 1e6
+	assert.InDelta(t, 0.0670566, wantUSD, 1e-9)
+	assert.InDelta(t, wantUSD, a.OfficialUSD, 1e-9, "刊例按日志倍率计：缓存命中 0.2 而不是 0.4")
+	assert.Zero(t, a.SiteSurchargeRows+a.SiteShortRows, "按日志倍率复算与站点实扣一致，不该有差额")
+
+	// 折扣取日志里的分组倍率（0.7 ÷ 7），不是拿结算额倒推出来的数。
+	disc := ComputeGroupDiscounts(agg.Rows, book, 7.0, DiscountOverrides{}, nil)
+	assert.InDelta(t, 0.1, disc.SettleFactor(a.Group), 1e-12)
+	assert.False(t, disc.Derived[a.Group], "有日志计费快照的行不该走反推")
+	assert.Equal(t, "ClaudeCode", a.DisplayGroup(), "倍率唯一时分组名保持原样")
+
+	// 账单文件：单价列与 AC 公式同源，算出来的结算额就是站点扣的那个数。
+	dir := t.TempDir()
+	templatePath, billPath := filepath.Join(dir, "template.xlsx"), filepath.Join(dir, "bill.xlsx")
+	buildBillFixtureTemplate(t, templatePath)
+	_, err = WriteBillFromTemplate(templatePath, billPath, agg.Rows, 2026, 11, book,
+		DiscountOverrides{}, 7.0, true, nil)
+	require.NoError(t, err)
+	f, sheet := readBill(t, billPath)
+	assert.Equal(t, "4", cell(t, f, sheet, 5, 3), "E 输入单价")
+	assert.Equal(t, "0.2", cell(t, f, sheet, 7, 3), "G 缓存命中单价 = 4 × 0.05")
+	assert.Equal(t, "20", cell(t, f, sheet, 9, 3), "I 输出单价")
+	assert.Equal(t, "5", cell(t, f, sheet, 11, 3), "K 5 分钟缓存创建单价")
+	settle, err := f.CalcCellValue(sheet, "V3", excelize.Options{RawCellValue: true})
+	require.NoError(t, err)
+	assert.InDelta(t, 23470.0/QuotaPerCNY, ToFloat(settle), 1e-5, "结算金额 = 站点扣费 0.04694 元")
+}
+
+// TestPromptIncludesCacheOutsideAnthropic 日志没标 anthropic 语义的请求，prompt_tokens 含缓存命中。
+//
+// 两条 grok-4.7 的真实日志足以说明：prompt 几乎相同，带 1152 缓存命中的那条只扣了 1496，
+// 不带缓存的扣了 3824——站点是按「prompt − 缓存」计输入的。曾经认不出厂商的模型一律当成
+// anthropic 语义，输入没扣缓存，grok-4.7 整行多算 70%，未命中列也把缓存重复计了一次。
+func TestPromptIncludesCacheOutsideAnthropic(t *testing.T) {
+	const expr = `len <= 200000 ? tier("base", p*2 + c*6 + cr*0.5) : tier("tier_2", p*4 + c*12 + cr*1)`
+	headers := []string{"model_name", "group", "prompt_tokens", "completion_tokens", "quota", "other"}
+	grok := func(cache string) string {
+		return `{"cache_tokens":` + cache + `,"group_ratio":2.72,"model_ratio":0,"completion_ratio":0,` +
+			`"cache_ratio":0,"model_price":0,"matched_tier":"base","request_path":"/v1/chat/completions",` +
+			`"expr_b64":"` + b64(expr) + `"}`
+	}
+	gemini := `{"cache_tokens":7614,"cache_ratio":0.1,"model_ratio":0.375,"completion_ratio":5,` +
+		`"group_ratio":3.5,"model_price":-1,"request_path":"/v1beta/models/gemini-3.8-flash:generateContent"}`
+	rows := [][]string{
+		{"grok-4.7", "Offical-Grok", "1243", "57", "1496", grok("1152")},
+		{"grok-4.7", "Offical-Grok", "1250", "52", "3824", grok("0")},
+		{"gemini-3.8-flash", "Vertex", "10078", "6", "4273", gemini},
+	}
+
+	agg, err := AggregateFromRows(rows, headers, nil, 7.0, false, nil, false, nil)
+	require.NoError(t, err)
+	require.Len(t, agg.Rows, 2)
+	byModel := map[string]*AggRow{}
+	for _, a := range agg.Rows {
+		byModel[a.Model] = a
+	}
+
+	g := byModel["grok-4.7"]
+	assert.Equal(t, float64(1243-1152+1250), g.Uncached, "未命中 = prompt − 缓存命中")
+	assert.Equal(t, 1152.0, g.CacheRead)
+	wantUSD := ((1243-1152)*2 + 57*6 + 1152*0.5 + 1250*2 + 52*6) / 1e6
+	assert.InDelta(t, wantUSD, g.OfficialUSD, 1e-9)
+	assert.Zero(t, g.SiteSurchargeRows+g.SiteShortRows, "按表达式复算必须与站点实扣一致")
+	assert.InDelta(t, (1496+3824)/QuotaPerCNY, OfficialListCNY(g, 7.0)*g.RatioDiscount(), 1e-5)
+
+	v := byModel["gemini-3.8-flash"]
+	assert.Equal(t, 2464.0, v.Uncached, "Gemini 同理：10078 − 7614")
+	assert.Zero(t, v.SiteSurchargeRows+v.SiteShortRows)
+}
+
+// TestSiteDeductionReconciledPerRow 逐行核对「刊例 × 分组倍率 × 500000 = 站点扣费」。
+//
+// 对不上时以站点实扣入账，差额单列、写进备注，不许再被吞进一个反推出来的折扣里：
+//   - 多扣：日志没给明细的附加费（真实数据里是每次网页搜索 0.01 美金 = 3500 额度）；
+//   - 少扣：复算口径有错的信号，必须告警；
+//   - 日志给了 tool_surcharges 明细时按明细计，不算差额。
+func TestSiteDeductionReconciledPerRow(t *testing.T) {
+	headers := []string{"model_name", "group", "prompt_tokens", "completion_tokens", "quota", "other"}
+	// 刊例 (13377×4 + 595×20) / 1e6 = 0.065408 美金 → 额度 22892.8，四舍五入 22893。
+	base := `"usage_semantic":"anthropic","cache_tokens":0,"cache_ratio":0.05,"cache_creation_ratio":1.25,` +
+		`"model_ratio":2,"completion_ratio":5,"group_ratio":0.7,"model_price":-1`
+	one := func(quota, extra string) *AggRow {
+		rows := [][]string{{"claude-opus-5-5", "ClaudeCode", "13377", "595", quota, "{" + base + extra + "}"}}
+		agg, err := AggregateFromRows(rows, headers, nil, 7.0, false, nil, false, nil)
+		require.NoError(t, err)
+		require.Len(t, agg.Rows, 1)
+		return agg.Rows[0]
+	}
+	const tokenUSD = (13377*4 + 595*20) / 1e6
+
+	exact := one("22893", "")
+	assert.InDelta(t, tokenUSD, exact.OfficialUSD, 1e-9, "取整误差之内不调整")
+	assert.Zero(t, exact.AdjustUSD)
+
+	// 真实日志：同样的用量扣了 26393，多出的 3500 是一次网页搜索，日志里没有明细。
+	surcharge := one("26393", "")
+	assert.InDelta(t, 26393/(0.7*QuotaPerCNY), surcharge.OfficialUSD, 1e-9, "以站点实扣为准")
+	assert.Equal(t, 1, surcharge.SiteSurchargeRows)
+	assert.InDelta(t, 0.01, surcharge.SiteSurchargeUSD, 1e-6)
+	assert.InDelta(t, tokenUSD, surcharge.UnitListUSD(), 1e-9, "单价 × 用量的部分不变，差额单列")
+	info, alarms := listNotes(surcharge)
+	assert.Empty(t, alarms, "金额很小的附加费只作说明")
+	require.Len(t, info, 1)
+	assert.Contains(t, info[0], "站点实扣高于")
+
+	short := one("12000", "")
+	assert.InDelta(t, 12000/(0.7*QuotaPerCNY), short.OfficialUSD, 1e-9)
+	assert.Equal(t, 1, short.SiteShortRows)
+	_, alarms = listNotes(short)
+	require.Len(t, alarms, 1, "站点少扣必须告警")
+	assert.Contains(t, alarms[0], "高于站点实扣")
+
+	// 日志带了 tool_surcharges 明细：网页搜索进 O 列，没有无法解释的差额。
+	detailed := one("26393", `,"tool_surcharges":[{"name":"web_search","count":1,"price":10}]`)
+	assert.Equal(t, 1.0, detailed.WebSearchCalls)
+	assert.Zero(t, detailed.SiteSurchargeRows)
+	assert.InDelta(t, tokenUSD+0.01, detailed.OfficialUSD, 1e-9)
+	assert.InDelta(t, 0, detailed.AdjustUSD, 1e-9, "网页搜索由 O 列承担，AC 不需要加项")
 }

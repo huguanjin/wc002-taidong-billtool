@@ -124,27 +124,32 @@ func TestNoSilentZeroWhenPriceMissing(t *testing.T) {
 	_ = row
 }
 
-// TestTaskQuotaAdjustmentDetection 额度调整行的判别依据是 other.task_id。
+// TestTaskQuotaAdjustmentDetection 额度调整行的判别依据是 other 里的 task_id 与 is_task。
 //
 // 用 type 单值判会漏：补扣的结算行也是 type=2，与原始消费行同类型。
+// 只看 task_id 也会错：有的站点版本在任务**消费行**上同样写 task_id（带 is_task=true），
+// 它们被当成「补扣」后额度进了调整项、刊例为 0，整批视频任务在账单上金额是 0。
 func TestTaskQuotaAdjustmentDetection(t *testing.T) {
 	cases := []struct {
-		name  string
-		other string
-		want  bool
+		name    string
+		other   string
+		logType string
+		want    bool
 	}{
-		{"原始消费行（无 task_id）", `{"is_task":true,"model_price":0.12}`, false},
-		{"退款行（有 task_id）", `{"task_id":42,"reason":"failed"}`, true},
-		{"补扣结算行（有 task_id）", `{"task_id":42,"pre_consumed_quota":100}`, true},
-		{"task_id 是字符串", `{"task_id":"42"}`, true},
-		{"task_id 为 0 视为没有", `{"task_id":0}`, false},
-		{"普通消费行", `{"group_ratio":1.8}`, false},
-		{"other 为空", ``, false},
-		{"other 不是 JSON", `not json`, false},
+		{"原始消费行（无 task_id）", `{"is_task":true,"model_price":0.12}`, "2", false},
+		{"退款行（有 task_id）", `{"task_id":42,"reason":"failed"}`, "6", true},
+		{"补扣结算行（有 task_id）", `{"task_id":42,"pre_consumed_quota":100}`, "2", true},
+		{"task_id 是字符串", `{"task_id":"42"}`, "2", true},
+		{"task_id 为 0 视为没有", `{"task_id":0}`, "2", false},
+		{"普通消费行", `{"group_ratio":1.8}`, "2", false},
+		{"other 为空", ``, "2", false},
+		{"other 不是 JSON", `not json`, "2", false},
+		{"任务消费行同时带 task_id：是消费不是补扣", `{"is_task":true,"task_id":"t_1","model_price":1}`, "2", false},
+		{"退款行即使带 is_task 也是退款", `{"is_task":true,"task_id":"t_1","model_price":1}`, "6", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, IsTaskQuotaAdjustment(tc.other))
+			assert.Equal(t, tc.want, IsTaskQuotaAdjustment(tc.other, tc.logType))
 		})
 	}
 }
@@ -256,11 +261,11 @@ func TestNegativeNetAmountNotClamped(t *testing.T) {
 func TestMakeupSettlementRowNotPricedTwice(t *testing.T) {
 	headers := []string{"model_name", "group", "prompt_tokens", "completion_tokens", "quota", "other", "type"}
 	rows := [][]string{
-		// 原始消费行：预扣 500000
-		{"gpt-5.5", "vip", "1000000", "100000", "500000", `{"is_task":true,"group_ratio":1.8,"model_price":0.12}`, "2"},
-		// 补扣结算行：实际 800000，补 300000。它带着 model_price，
+		// 原始消费行：预扣 108000 = 单次价 0.12 × 倍率 1.8 × 500000（n = 1）
+		{"gpt-5.5", "vip", "1000000", "100000", "108000", `{"is_task":true,"group_ratio":1.8,"model_price":0.12}`, "2"},
+		// 补扣结算行：实际 408000，补 300000。它带着 model_price，
 		// 若被当消费行会再加一次 0.12 的刊例。
-		{"gpt-5.5", "vip", "0", "0", "300000", `{"task_id":5,"pre_consumed_quota":500000,"actual_quota":800000,"model_price":0.12,"group_ratio":1.8}`, "2"},
+		{"gpt-5.5", "vip", "0", "0", "300000", `{"task_id":5,"pre_consumed_quota":108000,"actual_quota":408000,"model_price":0.12,"group_ratio":1.8}`, "2"},
 	}
 
 	agg, err := AggregateFromRows(rows, headers, NewPriceBook(), 7.0, false, nil, false, nil)
@@ -272,10 +277,10 @@ func TestMakeupSettlementRowNotPricedTwice(t *testing.T) {
 	assert.InDelta(t, 0.12, got.OfficialUSD, 1e-9,
 		"补扣行的 model_price 不能把刊例再加一遍")
 	// Quota 只累计原始消费行；补扣是额度调整，进 QuotaDelta。
-	assert.Equal(t, 500000.0, got.Quota, "Quota 只含原始消费行")
+	assert.Equal(t, 108000.0, got.Quota, "Quota 只含原始消费行")
 	assert.Equal(t, -300000.0, got.QuotaDelta, "补扣记负数，净结算要加回来")
-	// 净结算 = (500000 − (−300000)) / 500000 = 1.6 元，即预扣 + 补扣的总额度。
-	assert.InDelta(t, 1.6, got.SiteCNY(), 1e-9)
+	// 净结算 = (108000 − (−300000)) / 500000 = 0.816 元，即预扣 + 补扣的总额度。
+	assert.InDelta(t, 0.816, got.SiteCNY(), 1e-9)
 }
 
 // TestRefundRowExcludedFromSanitizedLog 客户版脱敏日志里不该出现退款行。
@@ -310,4 +315,91 @@ func (w *recordingSanitizedWriter) WriteRow(row []string, _, _, _ float64, _ Row
 	copy(cp, row)
 	w.rows = append(w.rows, cp)
 	return nil
+}
+
+// TestTaskConsumptionRowsAreBilled 任务计费的消费行（视频生成）必须入账，哪怕它 token 全 0、还带着 task_id。
+//
+// 三条都是真实日志的形态。它们曾被当成「补扣调整行」：额度进了调整项、刊例是 0，
+// 账单上这两行金额为 0，而站点实际扣了 74.12 元。
+func TestTaskConsumptionRowsAreBilled(t *testing.T) {
+	headers := []string{"model_name", "group", "prompt_tokens", "completion_tokens", "quota", "other", "type"}
+	fixed := `{"is_task":true,"task_id":"task_1","model_price":1,"group_ratio":2.72,"request_path":"/v1/videos/generations"}`
+	tiered := `{"is_task":true,"task_id":"task_2","model_price":0,"group_ratio":2.72,"billing_mode":"tiered_expr",` +
+		`"matched_tier":"480p","usage_facts":{"seconds":1,"moderated":false,"resolution":"480p","input_images":0}}`
+	rows := [][]string{
+		// 固定单次价：model_price 1 × 倍率 2.72 × 500000 = 1360000。
+		{"grok-imagine-video-1.5", "Offical-Grok", "0", "0", "1360000", fixed, "2"},
+		// 同一个任务提交了 2 份：额度翻倍，次数也是 2。
+		{"grok-imagine-video-1.5", "Offical-Grok", "0", "0", "2720000", fixed, "2"},
+		// 没有固定单次价，站点按「时长 × 分辨率档位」计：刊例由站点扣费还原。
+		{"grok-imagine-video-1.5-lite", "Offical-Grok", "0", "0", "27200", tiered, "2"},
+	}
+
+	agg, err := AggregateFromRows(rows, headers, NewPriceBook(), 7.0, false, nil, false, nil)
+	require.NoError(t, err)
+	require.Len(t, agg.Rows, 2)
+	assert.Equal(t, 3, agg.RowCount, "三条都是消费行")
+	disc := ComputeGroupDiscounts(agg.Rows, NewPriceBook(), 7.0, DiscountOverrides{}, nil)
+	settle := func(a *AggRow) float64 { return OfficialListCNY(a, 7.0) * disc.SettleFactor(a.Group) }
+
+	video, lite := agg.Rows[0], agg.Rows[1]
+	require.Equal(t, "grok-imagine-video-1.5", video.Model)
+	assert.False(t, video.HasQuotaAdjustment, "消费行不是额度调整")
+	assert.Equal(t, 2, video.TaskRows)
+	assert.Equal(t, 3.0, video.ImagePerCallCount, "1 次 + 2 次")
+	assert.InDelta(t, 3.0, video.OfficialUSD, 1e-9, "刊例 = 单次价 × 次数")
+	assert.InDelta(t, 3*2.72, settle(video), 1e-9, "结算 = 站点扣费 8.16 元")
+
+	assert.InDelta(t, 27200/(2.72*QuotaPerCNY), lite.OfficialUSD, 1e-12, "刊例 = 站点扣费额度 ÷ 分组倍率")
+	assert.InDelta(t, 27200/QuotaPerCNY, settle(lite), 1e-9)
+	assert.Equal(t, 1.0, lite.TaskSeconds, "时长取自 usage_facts")
+	assert.Equal(t, []string{"480p"}, lite.ExprTiers, "档位写进账单的品质列")
+	assert.Zero(t, lite.UnpricedRows)
+
+	// 任务失败的退款（type=6）照旧冲抵：2 份的那个任务失败，退还 2720000，净额只剩 1 份。
+	// 同分组里还有按倍率结算的行（lite）时，含退款的桶也必须按净额结算——
+	// 两者若共用一个折扣键，先定下来的倍率折扣会让这笔退款等于没退。
+	refund := `{"task_id":"task_1","reason":"failed","model_price":1,"group_ratio":2.72}`
+	agg, err = AggregateFromRows(append(rows,
+		[]string{"grok-imagine-video-1.5", "Offical-Grok", "0", "0", "2720000", refund, "6"},
+	), headers, NewPriceBook(), 7.0, false, nil, false, nil)
+	require.NoError(t, err)
+	require.Len(t, agg.Rows, 2)
+	video, lite = agg.Rows[0], agg.Rows[1]
+	assert.Equal(t, 2, video.Rows, "退款不是一次请求")
+	assert.InDelta(t, 2.72, video.SiteCNY(), 1e-9, "净额 = 4080000 − 2720000")
+	disc = ComputeGroupDiscounts(agg.Rows, NewPriceBook(), 7.0, DiscountOverrides{}, nil)
+	assert.InDelta(t, 2.72, settle(video), 1e-9, "结算额必须是冲抵后的净额")
+	assert.InDelta(t, 27200/QuotaPerCNY, settle(lite), 1e-9, "同分组的其他行不受影响")
+}
+
+// TestUnreconciledBucketKeepsOwnDiscount 同一「分组|倍率」下，刊例没和站点扣费对上的桶
+// 不能沿用同组的倍率折扣。
+//
+// 按次计费的行反推不出整数张数时（这里站点按 1.5 倍尺寸系数扣了费），刊例只按 1 次计，
+// 它不满足「刊例 × 倍率 = 站点扣费」。同组里只要有一个按倍率结算的桶，折扣键上先定下来的
+// 就是倍率折扣——这一桶若共用，会按 0.12 × 1.8 结算，比站点实扣少收三分之一。
+func TestUnreconciledBucketKeepsOwnDiscount(t *testing.T) {
+	headers := []string{"model_name", "group", "prompt_tokens", "completion_tokens", "quota", "other", "type"}
+	rows := [][]string{
+		// 刊例 (1000000×5 + 100000×30) / 1e6 = 8 美金 → 额度 8 × 1.8 × 500000。
+		{"gpt-5.5", "vip", "1000000", "100000", "7200000", `{"group_ratio":1.8,"model_ratio":2.5,"completion_ratio":6}`, "2"},
+		// 单次价 0.12，站点扣了 1.5 份：0.12 × 1.8 × 500000 × 1.5 = 162000。
+		{"gpt-image-2-all", "vip", "0", "0", "162000", `{"group_ratio":1.8,"model_price":0.12}`, "2"},
+	}
+	agg, err := AggregateFromRows(rows, headers, NewPriceBook(), 7.0, false, nil, false, nil)
+	require.NoError(t, err)
+	require.Len(t, agg.Rows, 2)
+	disc := ComputeGroupDiscounts(agg.Rows, NewPriceBook(), 7.0, DiscountOverrides{}, nil)
+
+	for _, a := range agg.Rows {
+		settle := OfficialListCNY(a, 7.0) * disc.SettleFactor(a.Group)
+		assert.InDelta(t, a.Quota/QuotaPerCNY, settle, 1e-9, "%s 的结算额必须等于站点实扣", a.Model)
+	}
+	token, image := agg.Rows[0], agg.Rows[1]
+	require.Equal(t, "gpt-5.5", token.Model)
+	assert.True(t, token.HasRatioDiscount())
+	assert.False(t, image.HasRatioDiscount(), "张数反推不出来的桶不满足倍率恒等式")
+	assert.NotEqual(t, token.Group, image.Group, "两类桶不能共用折扣键")
+	assert.True(t, disc.Derived[image.Group], "它的折扣是反推值，账单备注会如实标明")
 }

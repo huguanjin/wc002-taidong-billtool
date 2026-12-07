@@ -2,6 +2,7 @@ package billing
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -83,6 +84,159 @@ type AggRow struct {
 	// HasQuotaAdjustment 本桶是否含额度调整行。
 	// 含退款时 HasRatioDiscount 的恒等式不成立，该桶必须退出「按精确倍率结算」那条路。
 	HasQuotaAdjustment bool
+
+	// ---- 以下字段把「刊例是怎么来的」拆开记，供账单的单价列、AC 列与备注使用 ----
+
+	// TokenUSD 五项 token 的美金分项合计（顺序同 TokenRates.array），RatedRows 是按
+	// 「单价 × token」计价的行数。RatedRows == Rows 时，单价列取 分项 ÷ 用量 得到的
+	// **实际生效单价**，AC 的「单价 × 用量」公式才能还原刊例。
+	//
+	// 单价列不能再去查价表：价表只有输入/输出两个价，缓存读、缓存创建只能按固定倍数推，
+	// 遇到站点另配了缓存倍率的模型（cache_ratio=0.05），账单会比站点实扣多出一倍的缓存费。
+	TokenUSD  [5]float64
+	RatedRows int
+	// UnitRates 各项首次出现的单价：某项整月没有用量时，单价列仍显示它而不是 0。
+	// rateFromUsage 标出该单价是否来自确有用量的行；UnitRatesMixed 表示账期内单价变过。
+	UnitRates      [5]float64
+	rateFromUsage  [5]bool
+	rateSeen       [5]bool
+	UnitRatesMixed bool
+	// DefaultedRateRows 日志没给缓存倍率、按内置默认倍率（0.1 / 1.25 / 2）计价的行数。
+	DefaultedRateRows int
+	// AdjustUSD 刊例里既不是「单价 × 用量」、也不是 O 列网页搜索的那部分：
+	// 工具附加费、网页搜索单价与 10 美金/千次的差、以及站点实扣与复算的差额。
+	// 它会作为一个显式的加项出现在 AC 列，并在备注里拆开说明。
+	AdjustUSD float64
+	// WebSearchListedUSD 刊例里对应 O 列「网页搜索次数 × 10 / 1000」的那部分（S 列公式会再加回来）。
+	WebSearchListedUSD float64
+	// ToolUSD 日志 tool_surcharges 里网页搜索以外的工具附加费。
+	ToolUSD float64
+	// SiteSurcharge* 站点实扣**高于**按日志倍率复算的行数与差额（多为日志没给明细的工具调用）；
+	// SiteShort* 站点实扣**低于**复算的行数与差额（正数）。两者都已按站点实扣入账。
+	SiteSurchargeRows int
+	SiteSurchargeUSD  float64
+	SiteShortRows     int
+	SiteShortUSD      float64
+	// TaskRows 任务计费（视频/图片生成）的消费行数；TaskSeconds 是它们的时长合计。
+	TaskRows    int
+	TaskSeconds float64
+	// UnpricedRows 没有任何计价依据的行数；UnpricedQuota 是这些行的站点实扣额度。
+	UnpricedRows  int
+	UnpricedQuota float64
+	// RatioAmbiguous 同一个 (分组, 模型) 在账期内出现过多种倍率、被拆成了多行，
+	// C 列要带上倍率才分得清（见 DisplayGroup）。
+	RatioAmbiguous bool
+}
+
+// addPriced 把一行日志的计价结果并进本桶。
+//
+// 主账单（AggregateFromRows）与成本利润表（AggregateCostByChannel）都走这一处：
+// 两边各写一遍累加的话，新加的字段迟早只在一边生效——成本表里的行曾经就没累加
+// SiteListRows，同一个桶在两张表上走了两条不同的折扣路径。
+func (a *AggRow) addPriced(pr pricedRow) {
+	if a.Rows == 0 {
+		// 计费模式与币种以第一条消费行为准（桶可能是先被退款行建出来的）。
+		a.BillingMode = pr.BillingMode
+		a.ExprUnitCurrency = pr.ExprUnitCurrency
+	} else if pr.ExprUnitCurrency == "CNY" {
+		// 币种要一致：只要有一行是人民币系数，这一桶的单价列就得按人民币归一，
+		// 否则单价列会混着两种量纲的数字，客户没法读。
+		a.ExprUnitCurrency = "CNY"
+	}
+	// 同一 (模型,分组) 内可能混着两种口径：账期中途从 ratio 计费切到表达式，
+	// 或表达式降级行按价表算。整桶来源只有在完全一致时才可信，
+	// 不一致就记成 mixed，让折扣反推跳过这一桶而不是用半截分母算出个错数。
+	a.ListOrigin = mergesListOrigin(a.ListOrigin, pr.ListOrigin)
+	if pr.BillingExpr != "" {
+		a.BillingExpr = pr.BillingExpr
+	}
+	if pr.MatchedTier != "" && !containsString(a.ExprTiers, pr.MatchedTier) {
+		a.ExprTiers = append(a.ExprTiers, pr.MatchedTier)
+	}
+	a.Uncached += pr.Uncached
+	a.CacheRead += pr.CacheRead
+	a.Output += pr.Output
+	a.CacheWrite5m += pr.CacheWrite5m
+	a.CacheWrite1h += pr.CacheWrite1h
+	a.Quota += pr.Quota
+	a.OfficialUSD += pr.OfficialUSD
+	a.WebSearchCalls += pr.WebSearchCalls
+	a.ImagePerCallCount += pr.ImagePerCallCount
+	a.Rows++
+	if pr.SiteRatioList {
+		a.SiteListRows++
+	}
+
+	if pr.HasRates {
+		a.RatedRows++
+		usage := [5]float64{pr.Uncached, pr.CacheRead, pr.Output, pr.CacheWrite5m, pr.CacheWrite1h}
+		for i, rate := range pr.Rates.array() {
+			a.TokenUSD[i] += pr.TokenUSD[i]
+			used := usage[i] > 0
+			switch {
+			case !a.rateSeen[i], used && !a.rateFromUsage[i]:
+				// 优先记「确有用量的行」的单价：没有用量的行可能带着默认倍率。
+				a.UnitRates[i], a.rateSeen[i], a.rateFromUsage[i] = rate, true, used
+			case used && math.Abs(rate-a.UnitRates[i]) > 1e-9:
+				a.UnitRatesMixed = true
+			}
+		}
+	}
+	for _, d := range pr.DefaultedRates {
+		if d {
+			a.DefaultedRateRows++
+			break
+		}
+	}
+	a.WebSearchListedUSD += pr.WebSearchListedUSD
+	a.AdjustUSD += pr.OfficialUSD - pr.BaseUSD - pr.WebSearchListedUSD
+	a.ToolUSD += pr.ToolUSD
+	switch {
+	case pr.SiteAdjustUSD > 0:
+		a.SiteSurchargeRows++
+		a.SiteSurchargeUSD += pr.SiteAdjustUSD
+	case pr.SiteAdjustUSD < 0:
+		a.SiteShortRows++
+		a.SiteShortUSD -= pr.SiteAdjustUSD
+	}
+	if pr.IsTask {
+		a.TaskRows++
+		a.TaskSeconds += pr.TaskSeconds
+	}
+	if pr.Unpriced {
+		a.UnpricedRows++
+		a.UnpricedQuota += pr.Quota
+	}
+}
+
+// UnitListUSD 刊例里应当由「单价 × 用量」还原的那部分：总刊例减去显式加项（AdjustUSD）
+// 与 O 列网页搜索。没有任何加项时就是 OfficialUSD 本身。
+func (a *AggRow) UnitListUSD() float64 {
+	return a.OfficialUSD - a.AdjustUSD - a.WebSearchListedUSD
+}
+
+// EffectiveRates 本桶实际生效的五项单价（美金/百万 token）：分项美金 ÷ 用量。
+//
+// ok=false 表示本桶不是整桶按「单价 × token」计价的（含表达式、按次、任务行，或有行缺价），
+// 这时没有单价可言。某项没有用量时取首次出现的单价（见 UnitRates）。
+//
+// 账期内单价变过时这里得到的是按用量加权的平均值——它不是任何一天的牌价，
+// 但「单价 × 用量」能精确还原刊例，这正是单价列存在的意义。
+func (a *AggRow) EffectiveRates() (TokenRates, bool) {
+	if a.Rows == 0 || a.RatedRows != a.Rows {
+		return TokenRates{}, false
+	}
+	usage := [5]float64{a.Uncached, a.CacheRead, a.Output, a.CacheWrite5m, a.CacheWrite1h}
+	var out [5]float64
+	for i := range out {
+		out[i] = a.UnitRates[i]
+		if usage[i] > 0 {
+			// 取 10 位小数：0.2 这类牌价不会因为浮点累加显示成 0.19999999999999998，
+			// 而百亿级用量下由此带来的金额误差仍在 1e-6 美金以内。
+			out[i] = round(a.TokenUSD[i]/usage[i]*1_000_000, 10)
+		}
+	}
+	return TokenRates{out[0], out[1], out[2], out[3], out[4]}, true
 }
 
 // ExprUnitDivisor 表达式单价列落成「美金/百万token」要除的数：
@@ -97,32 +251,35 @@ func (a *AggRow) ExprUnitDivisor(exchangeRate float64) float64 {
 
 // HasRatioDiscount 该行能否直接按「本次请求实际使用的分组倍率」结算。
 //
-// 只对**阶梯表达式计费**的行成立，因为站内的 quota 就是表达式算出来的：
+// 成立的前提是这一桶的刊例**全部来自日志自带的计费快照**（阶梯表达式、model_ratio
+// 倍率、按次价），因为站内的 quota 就是由同一份快照算出来的：
 //
-//	quota = 表达式USD × GroupRatio × QuotaPerCNY
-//	而 OfficialUSD = 表达式USD
+//	quota = 刊例USD × GroupRatio × QuotaPerCNY
 //
 // 于是 结算额 = OfficialUSD × 汇率 × (GroupRatio / 汇率) = quota / QuotaPerCNY，
-// 与站内实收逐行严格相等。
+// 与站内实收逐行严格相等。折扣取的是日志里记的分组倍率——站点的配置值，
+// 不是拿「结算 ÷ 刊例」倒推出来的数：倒推值永远和结算额自洽，校验不了任何东西。
 //
-// 外部对标价的行（官网价/价表/ratio 快照）不满足这个关系：它们的 GroupRatio
-// 与「对标价」之间没有这种推导关系，硬套会把金额算错，所以返回 false 交回原逻辑。
+// 刊例取自价表/官网价的行不满足这个关系（它们的 GroupRatio 与「对标价」之间没有
+// 这种推导关系），硬套会把金额算错，所以返回 false 交回原逻辑。
 //
 // 桶内含额度调整（任务退款/补扣）时同样返回 false：那个恒等式的两边一边用 quota、
 // 一边用 OfficialUSD，退款只会动 quota（净额变了而刊例没变），等式立刻不成立。
 // 硬按倍率结算会让这一桶少收/多收恰好等于退款额的钱，而且看起来一切正常。
 // 交回反推路径后，结算系数会由「净结算 / 刊例人民币」算出，账实重新相符。
-//
-// 国产模型（IsCNYListed）还多一条路：它们在站上按人民币报价，ratio 快照行同样满足
-// 上面的恒等式，所以只要整桶刊例都来自日志计费快照（表达式或 model_ratio），也按倍率结算。
 func (a *AggRow) HasRatioDiscount() bool {
 	if a.HasQuotaAdjustment || a.GroupRatio <= 0 {
 		return false
 	}
-	if a.BillingMode == BillingModeTieredExpr && a.BillingExpr != "" {
+	if a.exprBilled() {
 		return true
 	}
-	return a.IsCNYListed() && a.Rows > 0 && a.SiteListRows == a.Rows
+	return a.Rows > 0 && a.SiteListRows == a.Rows
+}
+
+// exprBilled 本桶按站内阶梯表达式计费。
+func (a *AggRow) exprBilled() bool {
+	return a.BillingMode == BillingModeTieredExpr && a.BillingExpr != ""
 }
 
 // IsCNYListed 该模型在站上按人民币报价（与 priceRow 里换算币种用同一个判据）。
@@ -146,9 +303,14 @@ func (a *AggRow) RatioDiscount() float64 {
 //
 // 同一分组下出现多种倍率时会被拆成多行，光看「Codex」两行会困惑，
 // 因此把倍率缀在名字后面（Codex(0.4)）让客户能对上号。
-// 倍率唯一时保持原样，账单外观与以前一致。
+//
+// 按 token 倍率计费的海外模型只在确实被拆成多行时才带后缀（RatioAmbiguous）：
+// 这类行原本不带，客户已经按「分组名」核对过，倍率唯一时保持原样。
 func (a *AggRow) DisplayGroup() string {
 	if !a.HasRatioDiscount() {
+		return a.KeyGroup
+	}
+	if !a.exprBilled() && !a.IsCNYListed() && !a.RatioAmbiguous {
 		return a.KeyGroup
 	}
 	return fmt.Sprintf("%s(%s)", a.KeyGroup, trimRatio(a.GroupRatio))
@@ -379,6 +541,12 @@ type Summary struct {
 	RowCount           int          `json:"rowCount"`
 	CacheHitRows       int          `json:"cacheHitRows"`
 	WebSearchRows      int          `json:"webSearchRows"`
+	// Warnings 出账时需要人工看一眼的核对结果，一行账单一条：站点实扣与按日志倍率复算
+	// 对不上、缓存倍率缺失而用了默认值、有行未计价。与账单 AB 列的文字同源。
+	//
+	// 这些情况都**不会让出账失败**（金额已按站点实扣入账或如实留空），所以必须在页面上
+	// 明示——只写在 xlsx 的备注列里，出账的人不会去翻。
+	Warnings []string `json:"warnings,omitempty"`
 	// CostTotals 成本利润表的合计，仅当成本利润表**成功生成**时非 nil。
 	// 由后端算好而不是让前端去解析 xlsx：金额口径必须与表内公式（成本=AC×AF×汇率）
 	// 完全一致，两边各算一份必然随时间漂移。

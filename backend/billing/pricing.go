@@ -239,7 +239,51 @@ func ParseWebSearch(other string) (calls float64, price float64) {
 		}
 	}
 	price = jsonNumber(data["web_search_price"])
+	if calls <= 0 {
+		// 另一种日志形态把工具调用统一记在 tool_surcharges 里，没有上面那几个键。
+		if wsCalls, wsUSD, _ := toolSurcharges(data); wsCalls > 0 {
+			calls, price = wsCalls, wsUSD/wsCalls*1000
+		}
+	}
 	return calls, price
+}
+
+// ParseToolSurchargeUSD 日志 other.tool_surcharges 里**网页搜索以外**的工具附加费（美金）。
+// 网页搜索单独走 ParseWebSearch：它在账单上有自己的一列（O 列）。
+func ParseToolSurchargeUSD(other string) float64 {
+	data := parseOtherJSON(strings.TrimSpace(other))
+	if data == nil {
+		return 0
+	}
+	_, _, usd := toolSurcharges(data)
+	return usd
+}
+
+// toolSurcharges 汇总 tool_surcharges 数组：元素形如 {name, count, price}，
+// price 的单位是「美金 / 千次」。返回 (网页搜索次数, 网页搜索美金, 其余工具美金)。
+func toolSurcharges(data map[string]interface{}) (wsCalls, wsUSD, otherUSD float64) {
+	arr, ok := data["tool_surcharges"].([]interface{})
+	if !ok {
+		return 0, 0, 0
+	}
+	for _, item := range arr {
+		m, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		name, _ := m["name"].(string)
+		count, price := jsonNumber(m["count"]), jsonNumber(m["price"])
+		if count <= 0 || price <= 0 {
+			continue
+		}
+		if strings.Contains(strings.ToLower(name), "web_search") {
+			wsCalls += count
+			wsUSD += count * price / 1000.0
+		} else {
+			otherUSD += count * price / 1000.0
+		}
+	}
+	return wsCalls, wsUSD, otherUSD
 }
 
 // ParseModelPrice 日志 other.model_price；>0 表示按次固定美金价，-1 表示按 ratio。
@@ -377,11 +421,27 @@ func IsOpenAIOrGeminiModel(model string) bool {
 		strings.HasPrefix(m, "qwen")
 }
 
+// IsAnthropicModel 模型名是否属于 Claude 家族。
+//
+// 用「包含」而不是「前缀」：站点会给 Claude 起别名（anthropic.claude-…、cc-opus-…），
+// 而日志没写 usage_semantic 时只能靠名字判断它的 prompt 含不含缓存。
 func IsAnthropicModel(model string) bool {
-	return strings.HasPrefix(strings.ToLower(model), "claude")
+	m := strings.ToLower(model)
+	for _, kw := range []string{"claude", "opus", "sonnet", "haiku"} {
+		if strings.Contains(m, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // InferUsageSemantic 推断 prompt_tokens 语义：anthropic=已是未命中；openai=含缓存。
+//
+// 日志没写语义、模型名也不是 claude 时一律按 openai：站点只对 Anthropic 格式的请求
+// 记「不含缓存」的 prompt，其余接口（chat/completions、responses、gemini）记的都是含缓存的总量。
+//
+// 这个兜底原先是 anthropic，于是每接一个新厂商（grok 就是这样）缓存命中量都被重复计一次：
+// 未命中列虚高，阶梯表达式里的输入也没扣缓存，grok-4.7 一行因此多算了 70%。
 func InferUsageSemantic(model string, explicit string) string {
 	if explicit != "" {
 		return explicit
@@ -389,10 +449,20 @@ func InferUsageSemantic(model string, explicit string) string {
 	if IsAnthropicModel(model) {
 		return "anthropic"
 	}
-	if IsOpenAIOrGeminiModel(model) {
-		return "openai"
+	return "openai"
+}
+
+// RowUsageSemantic 一行日志的 prompt_tokens 语义，在 InferUsageSemantic 之上多看一眼本行用量。
+//
+// 只对「日志没写语义、模型名也认不出厂商」的行起作用：openai 语义下缓存是 prompt 的一部分，
+// 不可能比 prompt 还大；大了就说明 prompt 本来就不含缓存（改了名字的 Claude 模型、
+// 且日志版本早于 usage_semantic 字段）。
+func RowUsageSemantic(model, explicit string, prompt, cacheRead, cacheWrite5m, cacheWrite1h float64) string {
+	if explicit == "" && !IsAnthropicModel(model) && !IsOpenAIOrGeminiModel(model) &&
+		cacheRead+cacheWrite5m+cacheWrite1h > prompt {
+		return "anthropic"
 	}
-	return "anthropic"
+	return InferUsageSemantic(model, explicit)
 }
 
 func UsageSemanticFromOther(other string) string {
@@ -408,6 +478,10 @@ func UsageSemanticFromOther(other string) string {
 		if s, isStr := v.(string); isStr {
 			return s
 		}
+	}
+	// usage_semantic 出现之前的日志用 claude:true 标 Anthropic 格式的请求。
+	if b, ok := data["claude"].(bool); ok && b {
+		return "anthropic"
 	}
 	return ""
 }
@@ -525,10 +599,38 @@ func priceDiffers(table ModelPrice, official PriceUSD) bool {
 	return math.Abs(table.InputPerM-official.Input) > eps || math.Abs(table.OutputPerM-official.Output) > eps
 }
 
-// RowListUSD 单条请求的官方美金刊例（含阶梯与 web_search）。
-func RowListUSD(model string, promptTokens, uncached, cacheRead, cacheWrite5m, cacheWrite1h, output float64,
-	basePrice *ModelPrice, webSearchCalls, webSearchPricePer1k float64) float64 {
+// TokenRates 一次请求实际适用的五项单价（美金/百万 token），顺序与账单 E/G/I/K/M 列一致。
+type TokenRates struct {
+	Input, CacheRead, Output, CacheWrite5m, CacheWrite1h float64
+}
 
+// array 按 [未命中, 缓存读, 输出, 缓存创建5m, 缓存创建1h] 的固定顺序展开。
+func (r TokenRates) array() [5]float64 {
+	return [5]float64{r.Input, r.CacheRead, r.Output, r.CacheWrite5m, r.CacheWrite1h}
+}
+
+// scaled 各项单价同除一个数（币种换算用）。
+func (r TokenRates) scaled(divisor float64) TokenRates {
+	return TokenRates{r.Input / divisor, r.CacheRead / divisor, r.Output / divisor,
+		r.CacheWrite5m / divisor, r.CacheWrite1h / divisor}
+}
+
+// tokenListUSD 五项用量按各自单价计出的美金分项。
+func tokenListUSD(rates TokenRates, uncached, cacheRead, output, cacheWrite5m, cacheWrite1h float64) [5]float64 {
+	return [5]float64{
+		uncached * rates.Input / 1_000_000,
+		cacheRead * rates.CacheRead / 1_000_000,
+		output * rates.Output / 1_000_000,
+		cacheWrite5m * rates.CacheWrite5m / 1_000_000,
+		cacheWrite1h * rates.CacheWrite1h / 1_000_000,
+	}
+}
+
+func sum5(v [5]float64) float64 { return v[0] + v[1] + v[2] + v[3] + v[4] }
+
+// PriceTableRates 没有日志计费快照时，按价表（或内置阶梯表）得出的五项单价。
+// ok=false 表示一点价都取不到。
+func PriceTableRates(model string, promptTokens float64, basePrice *ModelPrice) (TokenRates, bool) {
 	var inp, outp, crp float64
 	if ti, to, tc, ok := ResolveTierPrices(model, promptTokens); ok {
 		inp, outp, crp = ti, to, tc
@@ -539,15 +641,22 @@ func RowListUSD(model string, promptTokens, uncached, cacheRead, cacheWrite5m, c
 			crp = v
 		}
 	} else {
-		if webSearchCalls > 0 && webSearchPricePer1k > 0 {
-			return webSearchCalls * webSearchPricePer1k / 1000.0
-		}
-		return 0
+		return TokenRates{}, false
 	}
+	return TokenRates{
+		Input: inp, CacheRead: crp, Output: outp,
+		CacheWrite5m: inp * CacheWrite5mMult, CacheWrite1h: inp * CacheWrite1hMult,
+	}, true
+}
 
-	w5p := inp * CacheWrite5mMult
-	w1p := inp * CacheWrite1hMult
-	usd := (uncached*inp + cacheRead*crp + output*outp + cacheWrite5m*w5p + cacheWrite1h*w1p) / 1_000_000
+// RowListUSD 单条请求的官方美金刊例（含阶梯与 web_search）。
+func RowListUSD(model string, promptTokens, uncached, cacheRead, cacheWrite5m, cacheWrite1h, output float64,
+	basePrice *ModelPrice, webSearchCalls, webSearchPricePer1k float64) float64 {
+
+	usd := 0.0
+	if rates, ok := PriceTableRates(model, promptTokens, basePrice); ok {
+		usd = sum5(tokenListUSD(rates, uncached, cacheRead, output, cacheWrite5m, cacheWrite1h))
+	}
 	if webSearchCalls > 0 && webSearchPricePer1k > 0 {
 		usd += webSearchCalls * webSearchPricePer1k / 1000.0
 	}
@@ -819,7 +928,9 @@ func weightedSiteDiscount(rows []*AggRow, groupKey string, exchangeRate float64)
 		if agg.Group != groupKey || agg.OfficialUSD <= 0 {
 			continue
 		}
-		settle += agg.Quota / QuotaPerCNY
+		// 用净额（已扣任务退款）：这一桶走到这里多半正是因为含退款，
+		// 拿预扣全额去算等于没退。
+		settle += agg.SiteCNY()
 		listing += agg.OfficialUSD * exchangeRate
 	}
 	if listing <= 0 {
@@ -1001,6 +1112,40 @@ func parseFloatValue(value interface{}) (float64, bool) {
 
 // groupRatioRe 兜底的 group_ratio 提取：匹配 "group_ratio": 0.4 这类片段。
 var groupRatioRe = regexp.MustCompile(`"group_ratio"\s*:\s*"?([0-9]*\.?[0-9]+)"?`)
+
+// RowRatioRates 把日志的 ratio 计费快照换算成五项单价（美金/百万 token）。
+//
+// 换算基准与站点一致：ratio=1 对应 $2/MTok，其余各项都是相对输入价的倍数——
+//
+//	输出 = 输入 × completion_ratio      缓存读 = 输入 × cache_ratio
+//	缓存创建 5m = 输入 × cache_creation_ratio(_5m)   1h = 输入 × cache_creation_ratio_1h
+//
+// 缓存类倍率必须取日志里这一行自己的值，不能用内置的 0.1 / 1.25 / 2：站点可以给单个模型
+// 配别的倍率（claude-opus-5-5 的缓存读是 0.05），用内置值会把这一项整体算错一倍。
+// 日志确实没给时才退回内置值，并在 defaulted 里标出是哪几项（下标同 TokenRates.array），
+// 由调用方在该行确有对应用量时写进账单备注。
+func RowRatioRates(other string, modelRatio, completionRatio float64) (rates TokenRates, defaulted [5]bool) {
+	readMult, w5Mult, w1Mult := CacheReadMult, CacheWrite5mMult, CacheWrite1hMult
+	defaulted[1], defaulted[3], defaulted[4] = true, true, true
+	if data := parseOtherJSON(strings.TrimSpace(other)); data != nil {
+		if r := optFloat(data, "cache_ratio"); r != nil && *r >= 0 {
+			readMult, defaulted[1] = *r, false
+		}
+		if r := optFloat(data, "cache_creation_ratio_5m"); r != nil && *r > 0 {
+			w5Mult, defaulted[3] = *r, false
+		} else if r := optFloat(data, "cache_creation_ratio"); r != nil && *r > 0 {
+			w5Mult, defaulted[3] = *r, false
+		}
+		if r := optFloat(data, "cache_creation_ratio_1h"); r != nil && *r > 0 {
+			w1Mult, defaulted[4] = *r, false
+		}
+	}
+	inp := modelRatio * 2
+	return TokenRates{
+		Input: inp, CacheRead: inp * readMult, Output: inp * completionRatio,
+		CacheWrite5m: inp * w5Mult, CacheWrite1h: inp * w1Mult,
+	}, defaulted
+}
 
 // ParseCacheWritePrices 解析缓存创建的单价（$/MTok）。
 //

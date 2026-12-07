@@ -88,9 +88,14 @@ func NewStrictPerCall(enabled bool, cfg map[ChannelModelKey]UpstreamBilling,
 	if !okModel || !okOther {
 		return s
 	}
+	idxType, okType := columnIndex(headers, "type")
 	for _, row := range rows {
 		other := cellAt(row, idxOther)
-		if IsTaskQuotaAdjustment(other) {
+		logType := ""
+		if okType {
+			logType = cellAt(row, idxType)
+		}
+		if IsTaskQuotaAdjustment(other, logType) {
 			continue
 		}
 		model := strings.TrimSpace(cellAt(row, idxModel))
@@ -278,12 +283,12 @@ func CollectPerCallIssues(headers []string, rows [][]string, strict *StrictPerCa
 		if hasQuota {
 			delta = ToFloat(cellAt(row, idxQuota))
 		}
-		adjustment := IsTaskQuotaAdjustment(other)
+		logType := ""
+		if hasType {
+			logType = cellAt(row, idxType)
+		}
+		adjustment := IsTaskQuotaAdjustment(other, logType)
 		if adjustment {
-			logType := ""
-			if hasType {
-				logType = cellAt(row, idxType)
-			}
 			d, ok := QuotaAdjustmentDelta(logType, delta)
 			if !ok {
 				continue
@@ -357,6 +362,7 @@ func ExtractRatioChannelIDs(headers []string, rows [][]string, strict *StrictPer
 	idxChannel, hasChannelCol := columnIndex(headers, "channel_id")
 	idxOther, hasOtherCol := columnIndex(headers, "other")
 	idxModel, hasModel := columnIndex(headers, "model_name")
+	idxType, hasType := columnIndex(headers, "type")
 	need := map[int]bool{}
 	for _, row := range rows {
 		if len(row) == 0 {
@@ -366,7 +372,11 @@ func ExtractRatioChannelIDs(headers []string, rows [][]string, strict *StrictPer
 		if hasOtherCol {
 			other = cellAt(row, idxOther)
 		}
-		adjustment := IsTaskQuotaAdjustment(other)
+		logType := ""
+		if hasType {
+			logType = cellAt(row, idxType)
+		}
+		adjustment := IsTaskQuotaAdjustment(other, logType)
 		plan := PlanRowCost(row, idxChannel, hasChannelCol, idxOther, hasOtherCol,
 			idxModel, hasModel, nil, 1, adjustment, strict)
 		if plan.PerCall {
@@ -443,12 +453,12 @@ func CollectPerCallStatus(headers []string, rows [][]string, strict *StrictPerCa
 		if hasQuota {
 			delta = ToFloat(cellAt(row, idxQuota))
 		}
-		adjustment := IsTaskQuotaAdjustment(other)
+		logType := ""
+		if hasType {
+			logType = cellAt(row, idxType)
+		}
+		adjustment := IsTaskQuotaAdjustment(other, logType)
 		if adjustment {
-			logType := ""
-			if hasType {
-				logType = cellAt(row, idxType)
-			}
 			d, ok := QuotaAdjustmentDelta(logType, delta)
 			if !ok {
 				continue

@@ -1797,6 +1797,12 @@ async function handleSubmit() {
         以下 (模型/分组) 缺少定价，账单中「一致性」列会标为「否」：
         {{ result.summary.missingPriceModels.join('，') }}
       </p>
+      <div class="warning" v-if="result.summary.warnings && result.summary.warnings.length > 0">
+        以下 {{ result.summary.warnings.length }} 项需要人工核对（同样的说明写在账单「备注」列）：
+        <ul>
+          <li v-for="(w, i) in result.summary.warnings" :key="'bw-' + i">{{ w }}</li>
+        </ul>
+      </div>
 
       <div class="downloads">
         <a class="btn" :href="result.billUrl">下载账单：{{ result.billFileName }}</a>

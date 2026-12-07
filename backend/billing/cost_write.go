@@ -69,7 +69,9 @@ func WriteCostFromTemplate(templatePath, outputPath string, rows []*CostRow, yea
 		{
 			Title: "上游成本（人民币）",
 			money: true,
-			// 成本与结算同源：成本 = 官方刊例(人民币) × 上游折扣 = AC × AF × 汇率。
+			// 成本与结算同源：成本 = 官方刊例(人民币) × 上游折扣 = (AC + O×10/1000) × AF × 汇率。
+			// 刊例项与 S 列是同一个式子：AC 不含 O 列的网页搜索（它由 S 列再加回来），
+			// 这里漏掉那一项的话，表内成本会比摘要里按整份刊例算的成本少一截。
 			// 写成公式而不是数值，财务/客户可在 Excel 里自行追溯到 AC 列。
 			write: func(rowIdx, r int, exchangeRate float64) (interface{}, string) {
 				if rowIdx >= len(rows) {
@@ -78,7 +80,7 @@ func WriteCostFromTemplate(templatePath, outputPath string, rows []*CostRow, yea
 				if _, ok := rows[rowIdx].UpstreamDiscount(); !ok {
 					return nil, ""
 				}
-				return nil, fmt.Sprintf("AC%d*AF%d*%s", r, r, formatFloat(exchangeRate))
+				return nil, fmt.Sprintf("(AC%d+O%d*10/1000)*AF%d*%s", r, r, r, formatFloat(exchangeRate))
 			},
 			sumInTotal: true,
 		},

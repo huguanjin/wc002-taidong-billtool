@@ -569,7 +569,7 @@ func TestWriteCostFromTemplateLayout(t *testing.T) {
 
 	// AG 上游成本是公式，引用同行的 AC 与 AF，而不是写死的数值。
 	costFormula := formula(t, file, sheet, 33, 3)
-	assert.Equal(t, "AC3*AF3*7", costFormula, "AG 应为可追溯的公式")
+	assert.Equal(t, "(AC3+O3*10/1000)*AF3*7", costFormula, "AG 应为可追溯的公式")
 
 	// 第二行：未维护倍率 → AF/AG 留空（不能写 0，那会被读成上游免费）。
 	assert.Equal(t, "", cell(t, file, sheet, 32, 4), "未维护倍率的 AF 必须留空")

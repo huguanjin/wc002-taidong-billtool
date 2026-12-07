@@ -1255,6 +1255,18 @@ function summaryText(r) {
   return r.billSummary || r.costSummary || r.summaryText || ''
 }
 
+// billWarnings 这次出账里需要人工核对的事项（后端 Summary.warnings，与账单备注列同源），
+// 外加缺少定价的模型——那些行的金额是 0、没有计入合计。
+// 账单照常生成了，所以这些不会报错；不在这里明示的话，没人会去翻 xlsx 的备注列。
+function billWarnings(r) {
+  const out = [...(r.summary?.warnings || [])]
+  const missing = r.summary?.missingPriceModels || []
+  if (missing.length > 0) {
+    out.push(`以下 (模型/分组) 缺少定价，金额未计入合计：${missing.join('，')}`)
+  }
+  return out
+}
+
 // storedSummaries 已执行、且库里存了摘要的任务，按 taskId 索引，供计划列表展开显示。
 const storedSummaries = computed(() => {
   const out = {}
@@ -1852,6 +1864,13 @@ defineExpose({ loadAll })
         文件只保留 {{ jobRetentionHours }} 小时，请及时下载。
       </p>
       <div v-for="r in runSuccesses" :key="'sum-' + r.taskId">
+        <div v-if="billWarnings(r).length > 0" class="bill-warnings">
+          <strong>{{ r.taskName || ('任务 ' + r.taskId) }} 有 {{ billWarnings(r).length }} 项需要人工核对</strong>
+          <span class="hint inline">（账单已生成，同样的说明写在账单「备注」列）</span>
+          <ul>
+            <li v-for="(w, i) in billWarnings(r)" :key="r.taskId + '-w-' + i">{{ w }}</li>
+          </ul>
+        </div>
         <!-- 两种摘要互斥：标准模板给成本利润摘要（要成本表算出来才有），
              简易模板给账单摘要（金额是站点实收额度）。共用同一段 UI 与复制逻辑，
              区别只在标题与取哪一段文字。 -->
@@ -2462,6 +2481,18 @@ td.center {
 .result-box.ok {
   border-color: #b7e0c2;
   background: #f4fbf6;
+}
+.bill-warnings {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border: 1px solid #f0c36d;
+  border-radius: 6px;
+  background: #fffdf5;
+  font-size: 13px;
+}
+.bill-warnings ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
 }
 .result-list {
   margin: 8px 0 0;

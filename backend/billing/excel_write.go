@@ -2,6 +2,7 @@ package billing
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -280,13 +281,23 @@ func writeTemplateSheet(templatePath, outputPath string, rows []*AggRow, extras 
 
 		// 阶梯表达式模型：刊例由表达式逐条累加得出，同一行的请求可能分处不同档位
 		// （如 base / tier_2）。跨档行没有单一单价能还原金额，此时不写「单价×用量」。
-		hasExpr := agg.BillingMode == BillingModeTieredExpr && agg.BillingExpr != ""
+		hasExpr := agg.exprBilled()
 		_, isTiered := TieredModelPrices[agg.Model]
 		// 按次计费的行刊例是「单次价 × 张数」，不是「单价 × 用量」，两者对不上是正常的，
 		// 所以不能按单价还原。判据用聚合出来的调用次数，不再看 price.Source——
 		// 按次与否现在只由日志的 model_price 决定（见 priceRow），查价结果里已经没有这个来源了。
 		isPerCall := agg.ImagePerCallCount > 0
-		useTokenFormula := price != nil && !isPerCall && !isTiered && !hasExpr
+
+		// 单价列的来源：整桶都按「单价 × token」计价时，取**日志里实际生效的单价**
+		// （分项美金 ÷ 用量，见 EffectiveRates），而不是去查价表再按固定倍数推缓存价。
+		// 价表只有输入/输出两个价，缓存读一律按输入 ×0.1 推——站点给某个模型单独配了
+		// 缓存倍率（cache_ratio=0.05）时，账单上这一行会比站点实扣多出整整一倍的缓存费。
+		effRates, hasEff := agg.EffectiveRates()
+		useEffective := hasEff && !isPerCall && !isTiered && !hasExpr &&
+			math.Abs(effectiveUnitUSD(agg, effRates)-agg.UnitListUSD()) < 1e-6+1e-9*math.Abs(agg.UnitListUSD())
+		// 没有逐行计价结果可用的行（不经聚合直接构造的行）仍按价表单价写公式。
+		useTokenFormula := useEffective ||
+			(price != nil && !isPerCall && !isTiered && !hasExpr && agg.RatedRows == 0)
 
 		// 表达式行的等效单价只在「该行只命中一个档位、且单价加总恰好还原官方刊例」
 		// 时才有意义，判定统一走 ExprRowReconcile，与 X 列判据同源。
@@ -300,10 +311,13 @@ func writeTemplateSheet(templatePath, outputPath string, rows []*AggRow, extras 
 			exprRates, exprOK = ExprRowReconcile(agg.BillingExpr, agg, exprAt, exchangeRate)
 		}
 
-		// AC 列（官方刊例-美金）：能由 E/G/I/K/M 还原的行（普通价表行，或阶梯单档行），
-		// AC 直接是「单价×用量」公式，与单价列同源；不能还原的行（跨档、按次计费、
-		// isTiered 兜底展示价等），AC 落官方刊例本身——这是全表唯一允许出现裸数值的
-		// 单元格，且只出现在这一列，不再散落进 S/W 的公式字符串里。
+		// AC 列（官方刊例-美金）：能由 E/G/I/K/M 还原的行（按 token 单价计的行，或阶梯单档行），
+		// AC 是「单价×用量」公式，与单价列同源；不能还原的行（跨档、按次计费、
+		// isTiered 兜底展示价等），AC 落官方刊例本身。
+		//
+		// 刊例里「单价×用量」解释不了的部分（工具附加费、站点实扣与复算的差额，见
+		// AggRow.AdjustUSD）作为公式里一个**显式的加项**写出来，并在 AB 列逐项说明——
+		// 它是全表唯一允许出现在公式里的裸数值，不许再被吞进一个反推出来的折扣里。
 		// S/W 一律引用 AC，不再各写一套分支：S = (AC+O*10/1000)*汇率，W = (AC+O*10/1000)*折扣。
 		// 价格列在系数为 0 时会被留空（见下方 hasExpr 分支），留空写入的是空字符串
 		// 而不是数字 0；AC 公式若直接引用会在 Excel 里算出 #VALUE!（数字×文本）。
@@ -311,9 +325,15 @@ func writeTemplateSheet(templatePath, outputPath string, rows []*AggRow, extras 
 		reconcilable := useTokenFormula || exprOK
 		if reconcilable {
 			acExpr := fmt.Sprintf("(D%d*N(E%d)+F%d*N(G%d)+H%d*N(I%d)+J%d*N(K%d)+L%d*N(M%d))/1000000", r, r, r, r, r, r, r, r, r, r)
+			if adjust := round(agg.AdjustUSD, 6); adjust > 0 {
+				acExpr += "+" + formatFloat(adjust)
+			} else if adjust < 0 {
+				acExpr += formatFloat(adjust)
+			}
 			setFormula(29, r, acExpr, styleMoney)
 		} else {
-			setNum(29, r, agg.OfficialUSD, styleMoney)
+			// O 列的网页搜索会由 S 列公式再加一次，这里要先扣掉，否则重复计费。
+			setNum(29, r, agg.OfficialUSD-agg.WebSearchListedUSD, styleMoney)
 		}
 		setFormula(19, r, fmt.Sprintf("(AC%d+O%d*10/1000)*%s", r, r, formatFloat(exchangeRate)), styleMoney)
 
@@ -364,14 +384,19 @@ func writeTemplateSheet(templatePath, outputPath string, rows []*AggRow, extras 
 				readP = tier.Low[2]
 				w5P = display.InputPerM * CacheWrite5mMult
 				w1P = display.InputPerM * CacheWrite1hMult
+			case useEffective:
+				display = ModelPrice{InputPerM: effRates.Input, OutputPerM: effRates.Output, Currency: "USD", Source: "log_rates"}
+				readP, w5P, w1P = effRates.CacheRead, effRates.CacheWrite5m, effRates.CacheWrite1h
+				// 「与原厂定价一致」要求实际生效的单价与原厂价逐项相等，只看价表来源不够：
+				// 站点可以在同一个输入价上另配缓存倍率。
+				consistent = price != nil && isOfficialPriceSource(price, note) &&
+					!agg.UnitRatesMixed && ratesMatchPrice(agg, effRates, price)
 			default:
-				display = *price
-				readP, w5P, w1P = CacheUnitPrices(agg.Model, display.InputPerM)
-				consistent = strings.HasPrefix(price.Source, "anthropic_official") ||
-					strings.HasPrefix(price.Source, "gemini_official") ||
-					strings.HasPrefix(price.Source, "kimi_official") ||
-					strings.HasPrefix(price.Source, "image_official") ||
-					(strings.HasPrefix(price.Source, "price_table") && note == "")
+				if price != nil {
+					display = *price
+					readP, w5P, w1P = CacheUnitPrices(agg.Model, display.InputPerM)
+					consistent = isOfficialPriceSource(price, note)
+				}
 			}
 			f.SetCellValue(sheet, axisOf(5, r), display.InputPerM)
 			f.SetCellValue(sheet, axisOf(7, r), readP)
@@ -424,6 +449,21 @@ func writeTemplateSheet(templatePath, outputPath string, rows []*AggRow, extras 
 		if hasExpr && !exprOK {
 			notes = append(notes, "本行跨档，单价不适用，请按总金额核对")
 		}
+		// 刊例的构成与核对结果：任务计费、单价变动、附加费、站点实扣与复算的差额、未计价。
+		// 与页面摘要里的告警同源（见 listNotes），两处不会各说各的。
+		info, alarms := listNotes(agg)
+		for _, n := range append(info, alarms...) {
+			notes = appendNote(notes, n)
+		}
+		if agg.TaskRows > 0 {
+			// P 列：任务命中的品质档位（480p / 720p…）；R 列：任务时长合计。
+			if len(agg.ExprTiers) > 0 {
+				setStr(16, r, strings.Join(agg.ExprTiers, "、"))
+			}
+			if agg.TaskSeconds > 0 {
+				setNum(18, r, agg.TaskSeconds, styleAccounting)
+			}
+		}
 		// 折扣来源必须可追：价表/合同里查到的折扣是商务谈定值，
 		// 反推值只能保证账面对得上，不等于谈定的折扣。
 		//
@@ -450,10 +490,18 @@ func writeTemplateSheet(templatePath, outputPath string, rows []*AggRow, extras 
 					"折扣按本次请求实际使用的分组倍率结算（国产模型倍率即折扣：%s），金额与站内实收一致",
 					trimRatio(round(agg.RatioDiscount(), DiscountDecimals))))
 			} else {
+				tail := "金额与站内实收一致"
+				if math.Abs(exchangeRate-DiscountBaseFactor) > 1e-9 {
+					// 折扣的换算基数固定是 7；汇率设成别的数时，结算额不再等于站内实收，
+					// 必须把差多少写明白，不能还说「一致」。
+					tail = fmt.Sprintf("本次汇率 %s 与折扣换算基数 %s 不同，结算金额 = 站内实收 × %s ÷ %s",
+						formatFloat(exchangeRate), trimRatio(DiscountBaseFactor),
+						formatFloat(exchangeRate), trimRatio(DiscountBaseFactor))
+				}
 				notes = appendNote(notes, fmt.Sprintf(
-					"折扣按本次请求实际使用的分组倍率结算（倍率 %s ÷ %s = %s），金额与站内实收一致",
+					"折扣按本次请求实际使用的分组倍率结算（倍率 %s ÷ %s = %s），%s",
 					trimRatio(agg.GroupRatio), trimRatio(DiscountBaseFactor),
-					trimRatio(round(agg.RatioDiscount(), DiscountDecimals))))
+					trimRatio(round(agg.RatioDiscount(), DiscountDecimals)), tail))
 			}
 		}
 		if reason, bad := underivable[agg.Group]; bad {
@@ -529,10 +577,110 @@ func writeTemplateSheet(templatePath, outputPath string, rows []*AggRow, extras 
 	f.SetCellFormula(sheet, axisT, fmt.Sprintf("IF(S%d=0,0,V%d/S%d)", totalRow, totalRow, totalRow))
 	f.SetCellStyle(sheet, axisT, axisT, styleDiscountBold)
 
+	// 合计行备注：本次用的汇率，以及没能计价、因而**没有计入合计**的行。
+	// 汇率写在这里而不是只留在公式里：收件人不必点开单元格就能知道 S 列是对着哪个汇率算的。
+	totalNotes := []string{fmt.Sprintf("本次汇率：1 美金 = %s 元人民币", formatFloat(exchangeRate))}
+	if rowsN, quota := unpricedTotals(rows); rowsN > 0 {
+		totalNotes = append(totalNotes, fmt.Sprintf(
+			"另有 %d 行日志未计价、未计入合计（站点实扣合计 %s 元），见各行备注，需人工确认",
+			rowsN, trimMoney(quota/QuotaPerCNY)))
+	}
+	setStr(28, totalRow, strings.Join(totalNotes, "；"))
+
 	if err := f.SaveAs(outputPath); err != nil {
 		return nil, err
 	}
 	return missingPrices, nil
+}
+
+// effectiveUnitUSD 按单价列还原的美金刊例：Σ 用量 × 单价 ÷ 1e6。
+func effectiveUnitUSD(agg *AggRow, r TokenRates) float64 {
+	return sum5(tokenListUSD(r, agg.Uncached, agg.CacheRead, agg.Output, agg.CacheWrite5m, agg.CacheWrite1h))
+}
+
+// isOfficialPriceSource 查到的价是不是原厂价（官网价，或没有偏差备注的报价表价）。
+func isOfficialPriceSource(price *ModelPrice, note string) bool {
+	return strings.HasPrefix(price.Source, "anthropic_official") ||
+		strings.HasPrefix(price.Source, "gemini_official") ||
+		strings.HasPrefix(price.Source, "kimi_official") ||
+		strings.HasPrefix(price.Source, "image_official") ||
+		(strings.HasPrefix(price.Source, "price_table") && note == "")
+}
+
+// ratesMatchPrice 实际生效的单价是否与原厂价逐项相等（只比确有用量的项）。
+func ratesMatchPrice(agg *AggRow, eff TokenRates, price *ModelPrice) bool {
+	read, w5, w1 := CacheUnitPrices(agg.Model, price.InputPerM)
+	want := [5]float64{price.InputPerM, read, price.OutputPerM, w5, w1}
+	usage := [5]float64{agg.Uncached, agg.CacheRead, agg.Output, agg.CacheWrite5m, agg.CacheWrite1h}
+	for i, got := range eff.array() {
+		if usage[i] > 0 && math.Abs(got-want[i]) > 1e-6 {
+			return false
+		}
+	}
+	return true
+}
+
+// unpricedTotals 全表未计价的行数与对应的站点实扣额度。
+func unpricedTotals(rows []*AggRow) (n int, quota float64) {
+	for _, a := range rows {
+		n += a.UnpricedRows
+		quota += a.UnpricedQuota
+	}
+	return n, quota
+}
+
+// listNotes 一行账单的刊例说明，分两类返回：
+//
+//	info   —— 说明性的（任务计费、单价变动、工具附加费），只写进账单 AB 列；
+//	alarms —— 需要人看一眼的（站点实扣与复算对不上、用了默认倍率、未计价），
+//	          AB 列与页面摘要都要出现。
+//
+// 两处共用同一个函数：账单里写了「未计价」而页面上没提示的话，出账的人不会去翻备注。
+func listNotes(agg *AggRow) (info, alarms []string) {
+	usd := func(v float64) string { return trimFixed(v, 4) }
+
+	if agg.TaskRows > 0 {
+		note := fmt.Sprintf("任务计费（视频/图片生成等异步任务）%d 次", agg.TaskRows)
+		if agg.ListOrigin == ListOriginExpr && !agg.exprBilled() {
+			note += "，按站点阶梯价计费，刊例 = 站点扣费额度 ÷ 分组倍率"
+		}
+		info = append(info, note)
+	}
+	if agg.UnitRatesMixed {
+		info = append(info, "账期内单价有调整，单价列为按用量加权的平均值")
+	}
+	if agg.ToolUSD > 1e-9 {
+		info = append(info, fmt.Sprintf("含工具调用附加费 %s 美金（已计入 AC）", usd(agg.ToolUSD)))
+	}
+
+	if agg.SiteSurchargeRows > 0 {
+		note := fmt.Sprintf(
+			"%d 次请求的站点实扣高于按日志倍率复算的金额，差额 %s 美金已按站点实扣计入 AC（多为日志未给明细的网页搜索等工具调用）",
+			agg.SiteSurchargeRows, usd(agg.SiteSurchargeUSD))
+		// 占比小、金额也小的是正常的工具附加费，只作说明；又大又多就不像附加费了，要人看
+		// （缓存创建漏计价那次，差额占到一行的 7%）。
+		if agg.OfficialUSD > 0 && agg.SiteSurchargeUSD/agg.OfficialUSD > 0.01 && agg.SiteSurchargeUSD >= 0.1 {
+			alarms = append(alarms, "核对："+note+"，占本行刊例超过 1%，请人工确认")
+		} else {
+			info = append(info, note)
+		}
+	}
+	if agg.SiteShortRows > 0 {
+		alarms = append(alarms, fmt.Sprintf(
+			"核对：%d 次请求按日志倍率复算的金额高于站点实扣，差额 %s 美金已按站点实扣冲减，请人工核对计价口径",
+			agg.SiteShortRows, usd(agg.SiteShortUSD)))
+	}
+	if agg.DefaultedRateRows > 0 {
+		alarms = append(alarms, fmt.Sprintf(
+			"%d 行日志缺少缓存倍率，已按内置默认倍率计价（缓存读 %s、5 分钟创建 %s、1 小时创建 %s 倍）",
+			agg.DefaultedRateRows, trimRatio(CacheReadMult), trimRatio(CacheWrite5mMult), trimRatio(CacheWrite1hMult)))
+	}
+	if agg.UnpricedRows > 0 {
+		alarms = append(alarms, fmt.Sprintf(
+			"未计价：%d 行既没有日志计费快照、价表里也查不到价，金额未计入本行与合计（站点实扣 %s 元），需人工确认",
+			agg.UnpricedRows, trimMoney(agg.UnpricedQuota/QuotaPerCNY)))
+	}
+	return info, alarms
 }
 
 // mustAxis 把 (列,行) 转成单元格坐标。列/行都是代码里算出来的常量或循环变量，

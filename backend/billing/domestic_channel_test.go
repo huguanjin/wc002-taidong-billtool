@@ -315,8 +315,8 @@ func TestWriteCostLabelsDomesticChannel(t *testing.T) {
 	assert.InDelta(t, 0.4/7, ToFloat(cell(t, file, sheet, 32, 4)), 0.001)
 
 	// AG 上游成本仍是引用 AC 与 AF 的公式——折扣不同，公式一致，所以 Excel 里可追溯。
-	assert.Equal(t, "AC3*AF3*7", formula(t, file, sheet, 33, 3))
-	assert.Equal(t, "AC4*AF4*7", formula(t, file, sheet, 33, 4))
+	assert.Equal(t, "(AC3+O3*10/1000)*AF3*7", formula(t, file, sheet, 33, 3))
+	assert.Equal(t, "(AC4+O4*10/1000)*AF4*7", formula(t, file, sheet, 33, 4))
 }
 
 // ---- 观测与核对清单 ----

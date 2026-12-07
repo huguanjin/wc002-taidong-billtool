@@ -221,6 +221,15 @@ func inZone(at time.Time, tz string) time.Time {
 // 净输入（uncached）仍由 UncachedInputTokens 算，供 RowListUSD 使用，与这里无关。
 func BuildExprParams(model string, promptTokens, completion, cacheRead, cacheWrite5m, cacheWrite1h float64,
 	img, imgO, ai, ao float64, exprStr string) ExprParams {
+	return BuildExprParamsFor(InferUsageSemantic(model, ""), promptTokens, completion,
+		cacheRead, cacheWrite5m, cacheWrite1h, img, imgO, ai, ao, exprStr)
+}
+
+// BuildExprParamsFor 与 BuildExprParams 相同，但由调用方给出 prompt_tokens 的语义
+// （anthropic / openai）。逐行计价时必须用它：语义要与算「未命中」那一列的是同一个
+// （含日志里显式写的 usage_semantic），只按模型名再推一遍的话，改了名字的模型两处会不一致。
+func BuildExprParamsFor(semantic string, promptTokens, completion, cacheRead, cacheWrite5m, cacheWrite1h float64,
+	img, imgO, ai, ao float64, exprStr string) ExprParams {
 
 	c, err := compileExpr(exprStr)
 	if err != nil {
@@ -230,7 +239,7 @@ func BuildExprParams(model string, promptTokens, completion, cacheRead, cacheWri
 	}
 	used := c.usedVars
 
-	isClaudeSemantic := InferUsageSemantic(model, "") == "anthropic"
+	isClaudeSemantic := semantic == "" || semantic == "anthropic"
 
 	p := promptTokens
 	comp := completion
@@ -439,7 +448,7 @@ func ExprRowReconcile(exprStr string, agg *AggRow, at time.Time, exchangeRate fl
 	}
 	// 先归一到美金口径再与 OfficialUSD 比：两边同量纲，判据才有意义。
 	rates = rates.divideBy(agg.ExprUnitDivisor(exchangeRate))
-	if math.Abs(ExprUnitAmountUSD(agg, rates)/1e6-agg.OfficialUSD) >= 1e-6 {
+	if math.Abs(ExprUnitAmountUSD(agg, rates)/1e6-agg.UnitListUSD()) >= 1e-6 {
 		return ExprRates{}, false
 	}
 	return rates, true

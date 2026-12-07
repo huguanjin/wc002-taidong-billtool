@@ -168,23 +168,20 @@ func AggregateCostByChannel(rows [][]string, headers []string, book *PriceBook, 
 		// 成本侧同样不能计价：任务提交那条消费行已经算过一次上游成本了，
 		// 再按退款的 model_price 算一遍会把成本重复计入（或按 0 成本拉高毛利）。
 		// 额度调整要落到与主账单同一个桶键上，账单与成本表才能对上。
-		if IsTaskQuotaAdjustment(other) {
-			logType := ""
-			if hasType {
-				logType = cellAt(row, idxType)
-			}
+		logType := ""
+		if hasType {
+			logType = cellAt(row, idxType)
+		}
+		if IsTaskQuotaAdjustment(other, logType) {
 			if delta, ok := QuotaAdjustmentDelta(logType, quota); ok {
 				k := costKey{model: model, group: group, ratio: ratioBucket, channel: channelID}
 				cr, exists := buckets[k]
 				if !exists {
-					groupKey := group
-					if ratioBucket != "" {
-						groupKey = group + "|" + ratioBucket
-					}
 					// 渠道名与上游倍率照常带上：退款行仍属于那个渠道，
 					// 只是它不产生成本，成本列会算成 0。
 					cr = newCostRow(&AggRow{
-						Model: model, Group: groupKey, KeyGroup: group, GroupRatio: round(groupRatio, 4),
+						Model: model, Group: bucketGroupKey(group, ratioBucket, model),
+						KeyGroup: group, GroupRatio: round(groupRatio, 4),
 					}, channelID, quotas, domestic, channelNames)
 					buckets[k] = cr
 					order = append(order, k)
@@ -225,40 +222,15 @@ func AggregateCostByChannel(rows [][]string, headers []string, book *PriceBook, 
 		k := costKey{model: model, group: group, ratio: ratioBucket, channel: channelID}
 		cr, exists := buckets[k]
 		if !exists {
-			groupKey := group
-			if ratioBucket != "" {
-				groupKey = group + "|" + ratioBucket
-			}
-			agg := &AggRow{
-				Model: model, Group: groupKey, KeyGroup: group, GroupRatio: round(groupRatio, 4),
-				BillingMode: pr.BillingMode, ListOrigin: pr.ListOrigin,
-				ExprUnitCurrency: pr.ExprUnitCurrency,
-			}
-			cr = newCostRow(agg, channelID, quotas, domestic, channelNames)
+			// 桶键与主账单同源（见 bucketGroupKey），两张表的折扣才会落在同一个键上。
+			cr = newCostRow(&AggRow{
+				Model: model, Group: bucketGroupKey(group, ratioBucket, model),
+				KeyGroup: group, GroupRatio: round(groupRatio, 4),
+			}, channelID, quotas, domestic, channelNames)
 			buckets[k] = cr
 			order = append(order, k)
-		} else {
-			cr.ListOrigin = mergesListOrigin(cr.ListOrigin, pr.ListOrigin)
-			if pr.ExprUnitCurrency == "CNY" {
-				cr.ExprUnitCurrency = "CNY"
-			}
 		}
-		if pr.BillingExpr != "" {
-			cr.BillingExpr = pr.BillingExpr
-		}
-		if pr.MatchedTier != "" && !containsString(cr.ExprTiers, pr.MatchedTier) {
-			cr.ExprTiers = append(cr.ExprTiers, pr.MatchedTier)
-		}
-		cr.Uncached += pr.Uncached
-		cr.CacheRead += pr.CacheRead
-		cr.Output += pr.Output
-		cr.CacheWrite5m += pr.CacheWrite5m
-		cr.CacheWrite1h += pr.CacheWrite1h
-		cr.Quota += pr.Quota
-		cr.OfficialUSD += pr.OfficialUSD
-		cr.WebSearchCalls += pr.WebSearchCalls
-		cr.ImagePerCallCount += pr.ImagePerCallCount
-		cr.Rows++
+		cr.addPriced(pr)
 		if hasCreated {
 			if ts, ok := parseUnixTimestamp(cellAt(row, idxCreated)); ok && ts > 0 {
 				dt := time.Unix(ts, 0)
@@ -291,6 +263,12 @@ func AggregateCostByChannel(rows [][]string, headers []string, book *PriceBook, 
 		}
 		return out[i].ChannelID < out[j].ChannelID
 	})
+	aggRows := make([]*AggRow, len(out))
+	for i, cr := range out {
+		aggRows[i] = cr.AggRow
+	}
+	markRatioAmbiguous(aggRows)
+	separateDiscountKeys(aggRows)
 	return out, nil
 }
 

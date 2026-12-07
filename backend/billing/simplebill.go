@@ -225,6 +225,7 @@ func streamSimpleSanitizedRows(w SanitizedRowWriter, headers []string, rows [][]
 	idxOther, hasOther := col["other"]
 	idxType, hasType := col["type"]
 	idxPrompt, hasPrompt := col["prompt_tokens"]
+	idxModel, hasModel := col["model_name"]
 
 	for _, row := range rows {
 		if len(row) == 0 {
@@ -237,11 +238,11 @@ func streamSimpleSanitizedRows(w SanitizedRowWriter, headers []string, rows [][]
 
 		// 退款/补扣行不写进客户版明细：那是站点与用户之间的额度往来，
 		// 不是一次请求。与模板一同一处拦截，口径不能两样。
-		if IsTaskQuotaAdjustment(other) {
-			logType := ""
-			if hasType {
-				logType = cellAt(row, idxType)
-			}
+		logType := ""
+		if hasType {
+			logType = cellAt(row, idxType)
+		}
+		if IsTaskQuotaAdjustment(other, logType) {
 			if _, ok := QuotaAdjustmentDelta(logType, ToFloat(cellAt(row, col["quota"]))); ok {
 				continue
 			}
@@ -253,8 +254,15 @@ func streamSimpleSanitizedRows(w SanitizedRowWriter, headers []string, rows [][]
 		// 未命中输入量是个派生值（见 UncachedInputTokens），模板一由 priceRow 算出。
 		// 这里不跑计价，就按同一个函数自己算——复用函数而不是复制算式，
 		// 否则两套模板的「输入（未命中）」会算出不同的数。
-		details.UncachedInputTokens = UncachedInputTokens(
-			toFloatIdx(row, idxPrompt, hasPrompt), cacheRead, cacheWrite5m, cacheWrite1h, details.UsageSemantic)
+		// 语义同样要走 RowUsageSemantic：日志没写语义的行（GPT、Gemini、grok…）prompt 含缓存，
+		// 只看 details.UsageSemantic 会把它们当成「不含缓存」，未命中量凭空多出一份缓存。
+		prompt := toFloatIdx(row, idxPrompt, hasPrompt)
+		model := ""
+		if hasModel {
+			model = strings.TrimSpace(cellAt(row, idxModel))
+		}
+		details.UncachedInputTokens = UncachedInputTokens(prompt, cacheRead, cacheWrite5m, cacheWrite1h,
+			RowUsageSemantic(model, UsageSemanticFromOther(other), prompt, cacheRead, cacheWrite5m, cacheWrite1h))
 		if err := w.WriteRow(row, cacheRead, cacheWrite5m, cacheWrite1h, details); err != nil {
 			return err
 		}
@@ -485,12 +493,13 @@ func AggregateSimpleBillDetailed(rows [][]string, headers []string, opts SimpleB
 		// 与 AggRow.SiteCNY 同一符号约定；消费行就是它本身。
 		delta := quota
 
-		if IsTaskQuotaAdjustment(other) {
+		logType := ""
+		if hasType {
+			logType = cellAt(row, idxType)
+		}
+		adjustment := IsTaskQuotaAdjustment(other, logType)
+		if adjustment {
 			// 任务的结算/退款行：只调整额度，不累 token、不计次数、不算一次请求。
-			logType := ""
-			if hasType {
-				logType = cellAt(row, idxType)
-			}
 			d, ok := QuotaAdjustmentDelta(logType, quota)
 			if !ok {
 				// 带 task_id 但既不是 2 也不是 6：认不出来就不动额度，
@@ -532,7 +541,6 @@ func AggregateSimpleBillDetailed(rows [][]string, headers []string, opts SimpleB
 		// 成本与金额对不上——金额冲抵了、成本没冲抵，利润凭空变高。
 		// 判据与预检共用 RowCostReason：两边各写一套的话，会出现
 		// 「预检说没问题、账单说 392 行缺倍率」这种自相矛盾（那是修这个 bug 的起因）。
-		adjustment := IsTaskQuotaAdjustment(other)
 		plan := PlanRowCost(row, idxChannel, hasChannel, idxOther, hasOther,
 			idxModel, true, opts.UpstreamRatios, delta, adjustment, opts.Strict)
 		reason, ids := plan.Reason, plan.IDs

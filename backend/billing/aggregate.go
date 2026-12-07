@@ -122,16 +122,17 @@ func AggregateFromRows(rows [][]string, headers []string, book *PriceBook, excha
 		// 不该出现退款行——那是站点与用户之间的额度往来，属于商务决定（已确认：
 		// 客户版只给消费明细，账单金额已含冲抵）。放在这里一处拦下，比在写出路径里
 		// 再加一层过滤更难漏。
-		if IsTaskQuotaAdjustment(other) {
-			logType := ""
-			if hasType {
-				logType = cellAt(row, idxType)
-			}
+		logType := ""
+		if hasType {
+			logType = cellAt(row, idxType)
+		}
+		if IsTaskQuotaAdjustment(other, logType) {
 			if delta, ok := QuotaAdjustmentDelta(logType, quota); ok {
 				agg, exists := buckets[key]
 				if !exists {
 					agg = &AggRow{
-						Model: model, Group: group, KeyGroup: group, GroupRatio: round(groupRatio, 4),
+						Model: model, Group: bucketGroupKey(group, ratioBucket, model),
+						KeyGroup: group, GroupRatio: round(groupRatio, 4),
 					}
 					buckets[key] = agg
 					if !groupSeen[group] {
@@ -183,59 +184,19 @@ func AggregateFromRows(rows [][]string, headers []string, book *PriceBook, excha
 		agg, exists := buckets[key]
 		if !exists {
 			// Group 是「含倍率层级」的桶键，折扣、结算、备注都按它查；
-			// KeyGroup 保留原分组名供展示与价表折扣匹配。
-			// 必须用复合键，否则同分组的不同倍率会共用同一个折扣，
-			// 整组金额取决于第一行是哪个模型——不可复现的错误。
-			groupKey := group
-			if ratioBucket != "" {
-				groupKey = group + "|" + ratioBucket
-				// 国产模型的折扣口径与海外不同（倍率本身 vs 倍率÷7），同一分组里若两类模型
-				// 共用一个桶键，折扣会被先出现的那类决定。单独成桶，各算各的。
-				if VendorFamily(model) != "" {
-					groupKey += "|cny"
-				}
-			}
+			// KeyGroup 保留原分组名供展示与价表折扣匹配（见 bucketGroupKey）。
 			agg = &AggRow{
-				Model: model, Group: groupKey, KeyGroup: group, GroupRatio: round(groupRatio, 4),
-				BillingMode: pr.BillingMode,
-				// ListOrigin 先落下第一行的来源，同桶后续行由 mergesListOrigin 合并。
-				ListOrigin: pr.ListOrigin, ExprUnitCurrency: pr.ExprUnitCurrency,
+				Model: model, Group: bucketGroupKey(group, ratioBucket, model),
+				KeyGroup: group, GroupRatio: round(groupRatio, 4),
 			}
 			buckets[key] = agg
 			if !groupSeen[group] {
 				groupSeen[group] = true
 				groupOrder = append(groupOrder, group)
 			}
-		} else {
-			// 同一 (模型,分组) 内可能混着两种口径：账期中途从 ratio 计费切到表达式，
-			// 或表达式降级行按价表算。整桶来源只有在完全一致时才可信，
-			// 不一致就记成 mixed，让折扣反推跳过这一桶而不是用半截分母算出个错数。
-			agg.ListOrigin = mergesListOrigin(agg.ListOrigin, pr.ListOrigin)
-			// 币种同样要一致：只要有一行是人民币系数，这一桶的单价列就得按人民币归一，
-			// 否则单价列会混着两种量纲的数字，客户没法读。
-			if pr.ExprUnitCurrency == "CNY" {
-				agg.ExprUnitCurrency = "CNY"
-			}
 		}
-		if pr.BillingExpr != "" {
-			agg.BillingExpr = pr.BillingExpr
-		}
-		if pr.MatchedTier != "" && !containsString(agg.ExprTiers, pr.MatchedTier) {
-			agg.ExprTiers = append(agg.ExprTiers, pr.MatchedTier)
-		}
-		agg.Uncached += pr.Uncached
-		agg.CacheRead += pr.CacheRead
-		agg.Output += pr.Output
-		agg.CacheWrite5m += pr.CacheWrite5m
-		agg.CacheWrite1h += pr.CacheWrite1h
-		agg.Quota += pr.Quota
-		agg.OfficialUSD += pr.OfficialUSD
-		agg.WebSearchCalls += pr.WebSearchCalls
-		agg.ImagePerCallCount += pr.ImagePerCallCount
-		agg.Rows++
-		if pr.SiteRatioList {
-			agg.SiteListRows++
-		}
+		// 累加统一走 addPriced：主账单与成本利润表共用，新加的口径不会只在一边生效。
+		agg.addPriced(pr)
 		rowCount++
 
 		if hasCreated {
@@ -282,6 +243,8 @@ func AggregateFromRows(rows [][]string, headers []string, book *PriceBook, excha
 		}
 		return result[i].Model < result[j].Model
 	})
+	markRatioAmbiguous(result)
+	separateDiscountKeys(result)
 
 	month := mostCommon(monthCounter)
 	if month == 0 {
@@ -296,6 +259,71 @@ func AggregateFromRows(rows [][]string, headers []string, book *PriceBook, excha
 		Rows: result, Month: month, Year: year,
 		RowCount: rowCount, CacheHitRows: cacheHitRows, WebSearchRows: webSearchRows,
 	}, nil
+}
+
+// bucketGroupKey 账单桶的折扣键：分组 + 倍率（+ 国产标记）。
+//
+// 必须是复合键，否则同分组的不同倍率会共用同一个折扣，整组金额取决于第一行是哪个模型——
+// 不可复现的错误。国产模型的折扣口径与海外不同（倍率本身 vs 倍率÷7），同一分组里若两类模型
+// 共用一个桶键，折扣会被先出现的那类决定，所以单独成键、各算各的。
+//
+// 消费行与退款行都用它建桶：桶是先由哪一种行建出来的，键都得一样，
+// 否则「上月提交、本月退款」的桶会落在一个不带倍率的键上，与同分组的其他桶串折扣。
+func bucketGroupKey(group, ratioBucket, model string) string {
+	if ratioBucket == "" {
+		return group
+	}
+	key := group + "|" + ratioBucket
+	if VendorFamily(model) != "" {
+		key += "|cny"
+	}
+	return key
+}
+
+// markRatioAmbiguous 标出「同一个 (分组, 模型) 在账期内出现过多种倍率」的行（见 AggRow.RatioAmbiguous）。
+// 按倍率的种数判而不是按行数：成本利润表里同一个桶还会按渠道再拆，行数多不代表倍率多。
+func markRatioAmbiguous(rows []*AggRow) {
+	ratios := map[[2]string]map[float64]bool{}
+	for _, a := range rows {
+		k := [2]string{a.KeyGroup, a.Model}
+		if ratios[k] == nil {
+			ratios[k] = map[float64]bool{}
+		}
+		ratios[k][a.GroupRatio] = true
+	}
+	for _, a := range rows {
+		a.RatioAmbiguous = len(ratios[[2]string{a.KeyGroup, a.Model}]) > 1
+	}
+}
+
+// separateDiscountKeys 让结算口径不同的桶不共用折扣键。
+//
+// 折扣是按 Group 键解析的，同一「分组|倍率」下的各模型共用一个折扣，而且**先定下来的是
+// 倍率折扣**（见 ComputeGroupDiscounts）。只要键上有一个按分组倍率结算的桶，同键的其他桶
+// 就都跟着用倍率折扣——哪怕它们并不满足那条恒等式。两类桶必须分开：
+//
+//   - 含额度调整（任务退款/补扣）的桶：要按「净额 ÷ 刊例」单独结算。共用的话这一桶的退款
+//     等于没退，账单比站点实扣多收恰好等于退款额的钱。按模型单独成键。
+//   - 刊例不是整桶来自日志计费快照的桶（按次张数反推不出来、other 解析失败只能查价表…）：
+//     它们的刊例没有和站点扣费对过，直接套倍率折扣金额就不对。挪到同一个「|ext」键上，
+//     彼此之间仍按原来的办法合并反推。
+//
+// 键上本来就没有倍率结算桶时什么都不动：整组一起反推，与以前一致。
+func separateDiscountKeys(rows []*AggRow) {
+	ratioKeys := map[string]bool{}
+	for _, a := range rows {
+		if a.HasRatioDiscount() {
+			ratioKeys[a.Group] = true
+		}
+	}
+	for _, a := range rows {
+		switch {
+		case a.HasQuotaAdjustment:
+			a.Group += "|adj|" + a.Model
+		case ratioKeys[a.Group] && !a.HasRatioDiscount():
+			a.Group += "|ext"
+		}
+	}
 }
 
 // ExtractDistinctModels 提取日志中出现的去重模型名（按名称排序），用于生成账单前

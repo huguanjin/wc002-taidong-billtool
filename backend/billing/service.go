@@ -2,6 +2,7 @@ package billing
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -521,8 +522,26 @@ func buildSummary(agg *AggregateResult, book *PriceBook, exchangeRate float64, o
 	rowSummaries := make([]RowSummary, 0, len(agg.Rows))
 	settleTotal, listTotal := 0.0, 0.0
 	discountResult := ComputeGroupDiscounts(agg.Rows, book, exchangeRate, ov, manualMarkers)
+	var warnings []string
+	// 折扣的换算基数固定是 7（倍率 ÷ 7）。汇率设成别的数时，按分组倍率结算的海外模型
+	// 结算额会偏离站点实扣 汇率 ÷ 7 倍——这是设置的直接后果，但必须让出账的人知道。
+	if math.Abs(exchangeRate-DiscountBaseFactor) > 1e-9 && ov.Forced == nil {
+		for _, a := range agg.Rows {
+			if a.HasRatioDiscount() && !a.IsCNYListed() && !discountResult.Manual[a.Group] {
+				warnings = append(warnings, fmt.Sprintf(
+					"本次汇率 %s 与折扣换算基数 %s 不同：按分组倍率结算的海外模型，结算金额 = 站点实扣 × %s ÷ %s",
+					formatFloat(exchangeRate), trimRatio(DiscountBaseFactor),
+					formatFloat(exchangeRate), trimRatio(DiscountBaseFactor)))
+				break
+			}
+		}
+	}
 
 	for _, a := range agg.Rows {
+		// 需要人看一眼的核对结果，与账单 AB 列同源（见 listNotes）。
+		if _, alarms := listNotes(a); len(alarms) > 0 {
+			warnings = append(warnings, fmt.Sprintf("%s / %s：%s", a.Model, a.DisplayGroup(), strings.Join(alarms, "；")))
+		}
 		list := 0.0
 		// 阶梯表达式模型在价表里查不到条目，但刊例已由表达式算出，同样算「有价」。
 		hasPrice := HasKnownListPrice(a)
@@ -557,6 +576,7 @@ func buildSummary(agg *AggregateResult, book *PriceBook, exchangeRate float64, o
 		SettleCNYTotal: settleTotal, ListCNYTotal: listTotal, OverallDiscount: overallDisc,
 		MissingPriceModels: missingPrices, RowCount: agg.RowCount,
 		CacheHitRows: agg.CacheHitRows, WebSearchRows: agg.WebSearchRows,
+		Warnings: warnings,
 	}
 }
 
