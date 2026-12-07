@@ -129,7 +129,7 @@ type mmBillStyles struct {
 	// 小计 / 合计行
 	tLabel, tInt, tMoney, tRate, tFx int
 	// 明细数据行（9 号字）
-	dText, dCenter, dQty, dQtyFrac, dMoney, dDisc, dFx int
+	dText, dCenter, dQty, dQtyFrac, dMoney, dDisc, dDisc4, dFx int
 	// 盈亏核算（内部表）用：百分比、亏损标红
 	sPct, tPct, dPct, sBad int
 }
@@ -198,6 +198,7 @@ func mmNewBillStyles(f *excelize.File) (*mmBillStyles, error) {
 		dMoney:   mk(9, false, "", "", "", money, false, true),
 		dDisc:    mk(9, false, "", "", "center", "0.00##", false, true),
 		dFx:      mk(9, false, "", "", "center", fxFmt, false, true),
+		dDisc4:   mk(9, false, "", "", "center", rate, false, true),
 
 		sPct: mk(10, false, "", "", "center", "0.00%", false, true),
 		tPct: mk(10, true, "", total, "center", "0.00%", false, true),
@@ -319,12 +320,14 @@ func mmLayoutAccount(b *MMIssuedBatch, acc MMAccountSummary, conv bool) (*mmAccS
 	return a, nil
 }
 
-// MMBuildCustomerWorkbook 生成客户版 xlsx：按Key汇总 / 国内明细 / 海外明细（按客户实际涉及的账户生成）。
+// MMBuildCustomerWorkbook 生成客户版 xlsx：按Key汇总 / 国内按模型汇总 / 海外按模型汇总 / 国内明细 / 海外明细
+// （按客户实际涉及的账户生成）。
 //
 // 金额都写成公式并带缓存值，客户可以点开单元格自行核对：
 //   - 明细行：客户结算金额 = 结算原价 × 客户折扣；
 //   - 明细合计：SUM；
-//   - 汇总表各 Key：按接口密钥ID从明细表汇总；小计 = 各 Key 之和；综合折扣 = 客户结算 ÷ 结算原价。
+//   - 汇总表各 Key：按接口密钥ID从明细表汇总；小计 = 各 Key 之和；综合折扣 = 客户结算 ÷ 结算原价；
+//   - 按模型汇总：按模型名称从明细表汇总行数、用量与金额。
 func MMBuildCustomerWorkbook(b *MMIssuedBatch) ([]byte, error) {
 	f := excelize.NewFile()
 	defer f.Close()
@@ -352,6 +355,12 @@ func MMBuildCustomerWorkbook(b *MMIssuedBatch) ([]byte, error) {
 		return nil, err
 	}
 	_ = f.DeleteSheet("Sheet1")
+	// 汇总类的表排在前面，逐行明细放最后。
+	for _, a := range sheets {
+		if _, err := f.NewSheet(mmModelSheetName(a.acc.AccountLabel)); err != nil {
+			return nil, err
+		}
+	}
 	for _, a := range sheets {
 		if _, err := f.NewSheet(a.sheet); err != nil {
 			return nil, err
@@ -378,6 +387,11 @@ func MMBuildCustomerWorkbook(b *MMIssuedBatch) ([]byte, error) {
 
 	if err := mmWriteSummarySheet(f, st, b.Info, sheets, fx); err != nil {
 		return nil, err
+	}
+	for _, a := range sheets {
+		if err := mmWriteModelSheet(f, st, b.Info, a, fx); err != nil {
+			return nil, err
+		}
 	}
 	for _, a := range sheets {
 		if err := mmWriteDetailSheet(f, st, b.Info, a, fx); err != nil {

@@ -636,7 +636,7 @@ func TestPGMMBillingEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	xf, err := excelize.OpenReader(strings.NewReader(string(data)))
 	require.NoError(t, err)
-	assert.Equal(t, []string{"按Key汇总", "国内明细", "海外明细"}, xf.GetSheetList())
+	assert.Equal(t, []string{"按Key汇总", "国内按模型汇总", "海外按模型汇总", "国内明细", "海外明细"}, xf.GetSheetList())
 	rows, err := xf.GetRows("国内明细")
 	require.NoError(t, err)
 	assert.Equal(t, mmCustomerHeaders, rows[mmDetailHeadRow-1][:12])

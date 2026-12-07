@@ -205,7 +205,7 @@ func TestMMCustomerWithoutSettleCurrencyKeepsOriginalCurrencies(t *testing.T) {
 	require.NoError(t, err)
 	f, err := excelize.OpenReader(bytes.NewReader(data))
 	require.NoError(t, err)
-	assert.Equal(t, []string{"按Key汇总", "国内明细", "海外明细"}, f.GetSheetList())
+	assert.Equal(t, []string{"按Key汇总", "国内按模型汇总", "海外按模型汇总", "国内明细", "海外明细"}, f.GetSheetList())
 	for _, sheet := range []string{"国内明细", "海外明细"} {
 		rows, err := f.GetRows(sheet)
 		require.NoError(t, err)
@@ -313,6 +313,89 @@ func TestMMCustomerWorkbookUsesVerifiableFormulas(t *testing.T) {
 	rows, err = f2.GetRows("国内明细")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"汇率", "折算后金额", mmNoteHeader}, rows[mmDetailHeadRow-1][12:], "折扣备注排在折算列之后，不挪动公式引用的列")
+}
+
+// 每个账户一张「按模型汇总」：行数、用量、金额都按模型名称从该账户的明细表汇总（公式 + 缓存值）。
+func TestMMCustomerWorkbookModelSummarySheets(t *testing.T) {
+	fx := synthFixture()
+	in := fx.input(shuyanRules())
+	in.Customer = MMCustomer{ID: 1, Name: "数眼"}
+	lines := append([]MMLine{}, in.Lines...)
+	for i := range lines { // 给国内 M3 的行加上用量，H3 留 0
+		if lines[i].Account == MMAccountCN && lines[i].Model == "MiniMax-M3-512k" && lines[i].KeyID == keyDataeyes {
+			lines[i].InQty, lines[i].OutQty, lines[i].TotalQty = MMDecFromInt(1000), MMDecFromInt(500), MMDecFromInt(1500)
+		}
+	}
+	lines = append(lines, MMLine{ID: 91, ImportID: 1, SrcRow: 91, BizDate: "2026-11-26", KeyID: keyDataeyes, KeyNameRaw: "Dataeyes", Method: "adjust",
+		Model: "MiniMax-M3-512k", List: MustMMDec("-10"), Flag: "adjust", Account: MMAccountCN, Currency: "CNY"})
+	in.Lines = lines
+	in.DBRowCount++
+	in.DBListTotals = map[string]MMDec{MMAccountCN: fx.totals[MMAccountCN].Add(MustMMDec("-10")), MMAccountOS: fx.totals[MMAccountOS]}
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+	data, err := MMBuildCustomerWorkbook(buildBatchFromPreview(t, p, in.Customer))
+	require.NoError(t, err)
+	f, err := excelize.OpenReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer f.Close()
+	raw := excelize.Options{RawCellValue: true}
+	cell := func(sheet, c string) [2]string {
+		fm, err := f.GetCellFormula(sheet, c)
+		require.NoError(t, err)
+		v, err := f.GetCellValue(sheet, c, raw)
+		require.NoError(t, err)
+		return [2]string{fm, v}
+	}
+	// 国内：M3 四行（100+200+50+10）按 0.8，H3 一行 40 按 0.85；明细数据在第 5~9 行。按结算原价从高到低排。
+	const cn = "国内按模型汇总"
+	for c, want := range map[string][2]string{
+		"A4": {"", "模型"}, "A5": {"", "MiniMax-M3-512k"}, "A6": {"", "MiniMax-H3-768P"},
+		"B5": {"SUMPRODUCT(EXACT('国内明细'!$F$5:$F$9,A5)*1)", "4"},
+		"C5": {"SUMPRODUCT(EXACT('国内明细'!$F$5:$F$9,A5)*'国内明细'!$G$5:$G$9)", "4000"},
+		"D5": {"SUMPRODUCT(EXACT('国内明细'!$F$5:$F$9,A5)*'国内明细'!$H$5:$H$9)", "2000"},
+		"E5": {"SUMPRODUCT(EXACT('国内明细'!$F$5:$F$9,A5)*'国内明细'!$I$5:$I$9)", "6000"},
+		"F5": {"SUMPRODUCT(EXACT('国内明细'!$F$5:$F$9,A5)*'国内明细'!$J$5:$J$9)", "360"},
+		"G5": {"SUMPRODUCT(EXACT('国内明细'!$F$5:$F$9,A5)*'国内明细'!$L$5:$L$9)", "288"},
+		"H5": {"IF(F5=0,0,G5/F5)", "0.8"},
+		"B6": {"SUMPRODUCT(EXACT('国内明细'!$F$5:$F$9,A6)*1)", "1"}, "F6": {"SUMPRODUCT(EXACT('国内明细'!$F$5:$F$9,A6)*'国内明细'!$J$5:$J$9)", "40"},
+		"G6": {"SUMPRODUCT(EXACT('国内明细'!$F$5:$F$9,A6)*'国内明细'!$L$5:$L$9)", "34"}, "H6": {"IF(F6=0,0,G6/F6)", "0.85"},
+		"A7": {"", "合计"}, "B7": {"SUM(B5:B6)", "5"}, "C7": {"", ""}, "F7": {"SUM(F5:F6)", "400"}, "G7": {"SUM(G5:G6)", "322"},
+		"B8": {"", "1"}, "F8": {"'国内明细'!J14", "-10"}, "G8": {"'国内明细'!L14", "-8"}, // 调账单列，不进合计
+	} {
+		assert.Equal(t, want, cell(cn, c), c)
+	}
+	// 引用的确实是明细表的模型列与对应的金额列。
+	assert.Equal(t, [2]string{"", "模型"}, cell("国内明细", "F4"))
+	assert.Equal(t, [2]string{"", "MiniMax-M3-512k"}, cell("国内明细", "F5"))
+	assert.Equal(t, [2]string{"", "调账小计"}, cell("国内明细", "A14"))
+
+	// 海外：只有 M3 两行（30+70）。
+	const os_ = "海外按模型汇总"
+	for c, want := range map[string][2]string{
+		"A5": {"", "MiniMax-M3-512k"}, "B5": {"SUMPRODUCT(EXACT('海外明细'!$F$5:$F$6,A5)*1)", "2"},
+		"F5": {"SUMPRODUCT(EXACT('海外明细'!$F$5:$F$6,A5)*'海外明细'!$J$5:$J$6)", "100"}, "G6": {"SUM(G5:G5)", "80"},
+	} {
+		assert.Equal(t, want, cell(os_, c), c)
+	}
+	rows, err := f.GetRows(os_)
+	require.NoError(t, err)
+	assert.Len(t, rows[mmDetailHeadRow-1], 8, "不折算就没有汇率列")
+
+	// 需要折算的账户多出「汇率 / 折算后金额」。
+	in.Customer = MMCustomer{ID: 1, Name: "数眼", Currency: "USD", FxRate: "0.14"}
+	p, err = MMComputeBill(in)
+	require.NoError(t, err)
+	data, err = MMBuildCustomerWorkbook(buildBatchFromPreview(t, p, in.Customer))
+	require.NoError(t, err)
+	f2, err := excelize.OpenReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer f2.Close()
+	fm, err := f2.GetCellFormula(cn, "J5")
+	require.NoError(t, err)
+	assert.Equal(t, "G5*I5", fm)
+	v, err := f2.GetCellValue(cn, "J7", raw)
+	require.NoError(t, err)
+	assert.Equal(t, "45.08", v, "322 × 0.14")
 }
 
 // 客户名称是客户自己的命名，出现在标题里不算敏感字段；其他位置照常拦截。
