@@ -459,6 +459,7 @@ defineExpose({ loadBatches })
                   <th class="num">结算原价</th>
                   <th class="num">客户折扣</th>
                   <th class="num">客户结算</th>
+                  <th>折扣备注</th>
                   <th>标记</th>
                 </tr>
               </thead>
@@ -473,6 +474,7 @@ defineExpose({ loadBatches })
                   <td class="num">{{ ln.list }}</td>
                   <td class="num">{{ ln.q }}</td>
                   <td class="num">{{ ln.r }}</td>
+                  <td>{{ ln.custNote }}</td>
                   <td>
                     <span class="mm-badge bad" v-if="ln.custUnmatched">未配置</span>
                     <span class="mm-badge warn" v-if="ln.flag === 'adjust'">调账</span>
@@ -571,6 +573,7 @@ defineExpose({ loadBatches })
                 <th class="num">结算原价</th>
                 <th class="num">客户折扣</th>
                 <th class="num">客户结算</th>
+                <th>折扣备注</th>
                 <th>标记</th>
               </tr>
             </thead>
@@ -583,6 +586,7 @@ defineExpose({ loadBatches })
                 <td class="num">{{ dn.list }}</td>
                 <td class="num">{{ dn.q }}</td>
                 <td class="num">{{ dn.r }}</td>
+                <td>{{ dn.custNote }}</td>
                 <td>
                   <span class="mm-badge bad" v-if="dn.custUnmatched">未配置</span>
                   <span class="mm-badge warn" v-if="dn.flag === 'adjust'">调账</span>

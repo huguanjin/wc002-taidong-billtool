@@ -924,3 +924,50 @@ func TestPGMMRepairOverviewTotalsFromUploadedFile(t *testing.T) {
 	assert.True(t, pv.CanIssue)
 	assert.Empty(t, pv.NeedConfirm)
 }
+
+// 折扣备注随快照冻结：出账后再改规则备注，已出账单不变；重出才带上新备注。
+func TestPGMMCustNoteFrozenInSnapshot(t *testing.T) {
+	cfg := testPG(t)
+	require.NoError(t, EnsureMMSchema(cfg))
+	pf, err := ParseMMBill(buildMMBillWithAcctAdjust(t, "国内日模型明细", "账单调整", "-15"), "7月.xlsx")
+	require.NoError(t, err)
+	_, err = MMImportSheet(cfg, pf, MMImportOptions{Account: MMAccountCN, Actor: "t"})
+	require.NoError(t, err)
+	cust, err := UpsertMMCustomer(cfg, MMCustomerInput{Name: "数眼"}, "t")
+	require.NoError(t, err)
+	_, err = BindMMKeys(cfg, cust.ID, []string{"2065349946021781603", "2067165316965737074"}, "t")
+	require.NoError(t, err)
+	_, err = SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: cust.ID, Scope: MMScopeDefault, Discount: "0.8"}, "t")
+	require.NoError(t, err)
+	free, err := SaveMMRule(cfg, MMRuleInput{OwnerType: MMOwnerCustomer, CustomerID: cust.ID, Scope: MMScopeModel, Kind: MMKindOverride,
+		Target: "MiniMax-M3-512k", Discount: "0", StartDate: "2026-07-02", EndDate: "2026-07-02", Note: "官方免费体验"}, "t")
+	require.NoError(t, err)
+
+	notesOf := func(batchID int64) map[string]string {
+		b, err := LoadMMBatch(cfg, batchID)
+		require.NoError(t, err)
+		out := map[string]string{}
+		for _, l := range b.Lines {
+			out[l.BizDate] = l.CustNote
+		}
+		return out
+	}
+	v1, err := IssueMMBill(cfg, cust.ID, "2026-07-01", "2026-07-31", false, nil, "t")
+	require.NoError(t, err)
+	want := map[string]string{"2026-07-01": "", "2026-07-02": "官方免费体验", "2026-07-03": ""}
+	assert.Equal(t, want, notesOf(v1.BatchID))
+
+	_, err = SaveMMRule(cfg, MMRuleInput{ID: free.ID, OwnerType: MMOwnerCustomer, CustomerID: cust.ID, Scope: MMScopeModel, Kind: MMKindOverride,
+		Target: "MiniMax-M3-512k", Discount: "0", StartDate: "2026-07-02", EndDate: "2026-07-02", Note: "新品限时免费"}, "t")
+	require.NoError(t, err)
+	assert.Equal(t, want, notesOf(v1.BatchID), "已出账单的备注不跟着规则变")
+
+	v2, err := IssueMMBill(cfg, cust.ID, "2026-07-01", "2026-07-31", false, nil, "t")
+	require.NoError(t, err)
+	assert.Equal(t, "新品限时免费", notesOf(v2.BatchID)["2026-07-02"])
+	b2, err := LoadMMBatch(cfg, v2.BatchID)
+	require.NoError(t, err)
+	assert.Contains(t, MMBillSummaryText(b2), "    - 新品限时免费：MiniMax-M3-512k，2026-07-02，折扣 0，1 行，结算原价 100.0000，客户结算 0.0000")
+	_, err = MMBuildCustomerWorkbook(b2)
+	require.NoError(t, err)
+}

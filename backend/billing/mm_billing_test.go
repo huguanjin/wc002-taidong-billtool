@@ -209,7 +209,7 @@ func TestMMCustomerWithoutSettleCurrencyKeepsOriginalCurrencies(t *testing.T) {
 	for _, sheet := range []string{"国内明细", "海外明细"} {
 		rows, err := f.GetRows(sheet)
 		require.NoError(t, err)
-		assert.Len(t, rows[mmDetailHeadRow-1], 12, sheet+"：没有折算就没有汇率列")
+		assert.Len(t, rows[mmDetailHeadRow-1], 13, sheet+"：12 列 + 折扣备注；没有折算就没有汇率列")
 	}
 	assert.NotContains(t, MMBillSummaryText(b), "汇率")
 }
@@ -252,7 +252,8 @@ func TestMMCustomerWorkbookUsesVerifiableFormulas(t *testing.T) {
 	// 明细：表头在第 4 行，数据从第 5 行起；国内 6 行正常消耗 → 合计在第 11 行，调账另起一区。
 	rows, err := f.GetRows("国内明细")
 	require.NoError(t, err)
-	assert.Equal(t, mmCustomerHeaders, rows[mmDetailHeadRow-1])
+	assert.Equal(t, mmCustomerHeaders, rows[mmDetailHeadRow-1][:12])
+	assert.Equal(t, mmNoteHeader, rows[mmDetailHeadRow-1][12], "折扣备注在最后一列")
 	for i, h := range mmCustomerHeaders {
 		assert.True(t, strings.HasPrefix(h, mmCustomerColumns[i]), h)
 	}
@@ -308,7 +309,10 @@ func TestMMCustomerWorkbookUsesVerifiableFormulas(t *testing.T) {
 	assert.Equal(t, "L11*M11", fm)
 	rows, err = f2.GetRows("海外明细")
 	require.NoError(t, err)
-	assert.Len(t, rows[mmDetailHeadRow-1], 12, "海外本来就是 USD，不折算")
+	assert.Len(t, rows[mmDetailHeadRow-1], 13, "海外本来就是 USD，不折算")
+	rows, err = f2.GetRows("国内明细")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"汇率", "折算后金额", mmNoteHeader}, rows[mmDetailHeadRow-1][12:], "折扣备注排在折算列之后，不挪动公式引用的列")
 }
 
 // 客户名称是客户自己的命名，出现在标题里不算敏感字段；其他位置照常拦截。
@@ -674,6 +678,79 @@ func TestMMReconTextTruncatesLongGapList(t *testing.T) {
 	assert.NotContains(t, full, "未列出")
 	assert.Contains(t, full, "model-01：")
 	assert.Contains(t, short, "需补偿 765.0000 CNY")
+}
+
+// 客户折扣规则的备注（如「官方免费体验」）随命中的行进客户账单：明细多一列「折扣备注」，账单说明里也列出来。
+func TestMMCustomerRuleNoteShownOnBill(t *testing.T) {
+	fx := synthFixture()
+	free := rule(7, MMOwnerCustomer, 1, MMScopeSeries, "M3", "0", "2026-11-20", "2026-11-22")
+	free.Kind, free.Priority = MMKindOverride, MMRulePriority(MMKindOverride, MMScopeSeries)
+	free.Note = "  官方免费体验\n（限时） "
+	in := fx.input(append(shuyanRules(), free))
+	in.Customer = MMCustomer{ID: 1, Name: "数眼"}
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+
+	const note = "官方免费体验 （限时）" // 压成一行
+	got := map[string]string{}
+	for _, l := range p.Lines {
+		got[l.Account+" "+l.BizDate] = l.CustNote
+	}
+	assert.Equal(t, map[string]string{
+		"cn 2026-11-19": "", "cn 2026-11-20": note, "cn 2026-11-21": "", "cn 2026-11-22": note, "cn 2026-11-23": "",
+		"os 2026-11-21": note, "os 2026-11-25": "",
+	}, got, "只有命中这条规则的行带备注；没写备注的规则不带")
+	c := checkByCode(p, "cust_note")
+	assert.True(t, c.Passed, "「官方免费体验」是写给客户看的说明，允许")
+	assert.Contains(t, c.Message, "「"+note+"」（3 行）")
+	assert.True(t, p.CanIssue)
+
+	b := buildBatchFromPreview(t, p, in.Customer)
+	data, err := MMBuildCustomerWorkbook(b)
+	require.NoError(t, err, "备注列里的「官方」不拦")
+	f, err := excelize.OpenReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer f.Close()
+	col := map[string]string{}
+	for _, c := range []string{"M4", "M5", "M6", "M7", "M8", "M9", "M10"} {
+		v, err := f.GetCellValue("国内明细", c)
+		require.NoError(t, err)
+		col[c] = v
+	}
+	assert.Equal(t, map[string]string{"M4": "折扣备注", "M5": "", "M6": note, "M7": "", "M8": note, "M9": "", "M10": ""}, col)
+	fm, err := f.GetCellFormula("国内明细", "L6")
+	require.NoError(t, err)
+	assert.Equal(t, "J6*K6", fm, "前 12 列与公式不受影响")
+
+	text := MMBillSummaryText(b)
+	assert.Contains(t, text, "  折扣备注：\n    - "+note+"：MiniMax-M3-512k，2026-11-20 ~ 2026-11-22，折扣 0，2 行，结算原价 250.0000，客户结算 0.0000\n")
+	assert.Contains(t, text, "    - "+note+"：MiniMax-M3-512k，2026-11-21，折扣 0，1 行，结算原价 30.0000，客户结算 0.0000\n")
+
+	// 没有任何备注：说明文本里不出现这一节。
+	p0, err := MMComputeBill(fx.input(shuyanRules()))
+	require.NoError(t, err)
+	assert.NotContains(t, MMBillSummaryText(buildBatchFromPreview(t, p0, in.Customer)), "折扣备注")
+	assert.True(t, checkByCode(p0, "cust_note").Passed)
+
+	// 备注里写了成本口径（内部话术）：出账前就拦下并指出是哪条备注；即便绕过预览，导出也会拦。
+	rules := shuyanRules()
+	for i := range rules {
+		if rules[i].OwnerType == MMOwnerCustomer && rules[i].Scope == MMScopeDefault {
+			rules[i].Note = "官方永久5折，故折扣为8折"
+		}
+	}
+	pb, err := MMComputeBill(fx.input(rules))
+	require.NoError(t, err)
+	cb := checkByCode(pb, "cust_note")
+	assert.False(t, cb.Passed)
+	assert.Equal(t, "block", cb.Level)
+	require.NotEmpty(t, cb.Items)
+	assert.Contains(t, cb.Items[0], "永久5折")
+	assert.NotContains(t, cb.Items[0], "含「官方", "「官方」二字本身不算")
+	assert.False(t, pb.CanIssue)
+	_, err = MMBuildCustomerWorkbook(buildBatchFromPreview(t, pb, in.Customer))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "已阻断导出")
 }
 
 func TestMMRuleConflictDetection(t *testing.T) {

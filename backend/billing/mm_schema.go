@@ -233,6 +233,8 @@ func EnsureMMSchema(cfg PGConfig) error {
 			flag TEXT NOT NULL DEFAULT 'normal'
 		)`,
 		`CREATE INDEX IF NOT EXISTS mm_bill_line_snap_bill_idx ON mm_bill_line_snap (bill_id)`,
+		// cust_note：出账时命中的客户折扣规则的备注，随快照冻结，显示在客户账单的「折扣备注」列。老库补列。
+		`ALTER TABLE mm_bill_line_snap ADD COLUMN IF NOT EXISTS cust_note TEXT NOT NULL DEFAULT ''`,
 		`CREATE TABLE IF NOT EXISTS mm_audit_log (
 			id BIGSERIAL PRIMARY KEY,
 			actor TEXT NOT NULL DEFAULT '',

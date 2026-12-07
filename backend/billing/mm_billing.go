@@ -60,7 +60,12 @@ type MMBillLine struct {
 	RuleOff       int64
 	CustUnmatched bool
 	OffUnmatched  bool
+	// CustNote 命中的客户折扣规则的备注（如「官方免费体验」）。写给客户看：进客户账单明细的「折扣备注」列和账单说明。
+	CustNote string
 }
+
+// mmCleanNote 备注压成一行：去首尾空白，中间的换行 / 连续空白并成一个空格。
+func mmCleanNote(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 // MMCalcLine 按口径计算一行。第二个返回值是断言错误：R 必须等于 J×Q。
 func MMCalcLine(l MMLine, q, o MMDec) MMBillLine {
@@ -107,6 +112,7 @@ type MMLineView struct {
 	CustUnmatched bool   `json:"custUnmatched"`
 	OffUnmatched  bool   `json:"offUnmatched"`
 	ManualCust    string `json:"manualCust,omitempty"`
+	CustNote      string `json:"custNote,omitempty"`
 }
 
 // View 转成接口输出行。
@@ -117,7 +123,7 @@ func (b MMBillLine) View(lineNo int) MMLineView {
 		InQty: b.InQty.Trim(4), OutQty: b.OutQty.Trim(4), TotalQty: b.TotalQty.Trim(4),
 		List: b.List.Fixed(4), Q: b.Q.Trim(4), R: b.R.Fixed(4), O: b.O.Trim(4), P: b.P.Fixed(4),
 		Cost: b.N.Fixed(4), Margin: b.R.Sub(b.N).Fixed(4), Flag: b.Flag,
-		CustUnmatched: b.CustUnmatched, OffUnmatched: b.OffUnmatched,
+		CustUnmatched: b.CustUnmatched, OffUnmatched: b.OffUnmatched, CustNote: b.CustNote,
 	}
 	if b.ManualCust != nil {
 		v.ManualCust = b.ManualCust.Trim(4)
@@ -441,6 +447,7 @@ func MMComputeBill(in MMBillInput) (*MMBillPreview, error) {
 		b.CustUnmatched, b.OffUnmatched = !cok, !ook
 		if cr != nil {
 			b.RuleCust = cr.ID
+			b.CustNote = mmCleanNote(cr.Note)
 		}
 		if or != nil {
 			b.RuleOff = or.ID
@@ -588,6 +595,42 @@ func MMComputeBill(in MMBillInput) (*MMBillPreview, error) {
 	}
 	add(MMCheck{Code: "unmatched", Title: "客户折扣覆盖率 100%", Level: "confirm", Passed: len(unmatched) == 0,
 		Message: map[bool]string{true: cov, false: cov + "；未命中的行会按原价 1.0 计并标「未配置」，请补配折扣，或确认按原价出账"}[len(unmatched) == 0], Items: unmatched})
+
+	// 6.1 客户折扣备注：会原样出现在客户账单里，含成本口径字样的必须先改掉。
+	type noteAgg struct {
+		rows int
+		hits []string
+	}
+	notes := map[string]*noteAgg{}
+	var noteOrder []string
+	for _, b := range billed {
+		if b.CustNote == "" {
+			continue
+		}
+		n := notes[b.CustNote]
+		if n == nil {
+			n = &noteAgg{hits: mmScanNote(b.CustNote)}
+			notes[b.CustNote] = n
+			noteOrder = append(noteOrder, b.CustNote)
+		}
+		n.rows++
+	}
+	var noteShown, noteBad []string
+	for _, t := range noteOrder {
+		n := notes[t]
+		noteShown = append(noteShown, fmt.Sprintf("「%s」（%d 行）", t, n.rows))
+		if len(n.hits) > 0 {
+			noteBad = append(noteBad, fmt.Sprintf("「%s」含「%s」（%d 行）", t, strings.Join(n.hits, "、"), n.rows))
+		}
+	}
+	noteMsg := "没有带备注的客户折扣规则"
+	switch {
+	case len(noteBad) > 0:
+		noteMsg = "以下备注含成本口径的字样，会原样出现在客户账单里，请到「客户折扣管理」改掉该规则的备注后再出账"
+	case len(noteShown) > 0:
+		noteMsg = "这些备注会显示在客户账单明细的「折扣备注」列和账单说明里：" + strings.Join(noteShown, "；")
+	}
+	add(MMCheck{Code: "cust_note", Title: "客户折扣备注可以给客户看", Level: "block", Passed: len(noteBad) == 0, Message: noteMsg, Items: noteBad})
 
 	// 7. 未绑定客户的 Key 有消费
 	for k := range unassignedKeys {

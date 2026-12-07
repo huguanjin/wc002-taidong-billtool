@@ -748,6 +748,10 @@ defineExpose({ loadRules })
             备注
             <textarea v-model="draft.note" class="mm-textarea" rows="2"></textarea>
           </label>
+          <p class="mm-hint" v-if="isCustomer">
+            客户折扣的备注会显示在该客户账单明细的「折扣备注」列和账单说明里（如「官方免费体验」），是写给客户看的；
+            不要写官方给我们的折扣、成本、代金券等内部信息，否则出账会被拦下。不需要给客户看就留空。
+          </p>
           <p class="mm-error" v-if="formError">{{ formError }}</p>
         </div>
         <div class="mm-modal-foot">

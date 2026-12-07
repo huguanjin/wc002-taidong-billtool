@@ -435,9 +435,9 @@ func insertMMSnapshot(tx *sql.Tx, billID int64, lines []MMBillLine, lineNo *int)
 		var sb strings.Builder
 		sb.WriteString(`INSERT INTO mm_bill_line_snap (bill_id, line_no, src_line_id, import_id, biz_date, key_id, key_name_raw, key_name_display,
 			account, method, model, series_code, in_qty, out_qty, total_qty, list_amount, disc_amount, disc_rate, voucher, net_amount,
-			q_cust, r_cust, o_off, p_off, rule_id_cust, rule_id_off, cust_unmatched, off_unmatched, flag) VALUES `)
-		args := make([]interface{}, 0, (end-i)*(cols+1))
-		const n = cols + 1
+			q_cust, r_cust, o_off, p_off, rule_id_cust, rule_id_off, cust_unmatched, off_unmatched, flag, cust_note) VALUES `)
+		args := make([]interface{}, 0, (end-i)*(cols+2))
+		const n = cols + 2
 		for j, l := range lines[i:end] {
 			*lineNo++
 			if j > 0 {
@@ -457,7 +457,7 @@ func insertMMSnapshot(tx *sql.Tx, billID int64, lines []MMBillLine, lineNo *int)
 			}
 			args = append(args, billID, *lineNo, l.ID, l.ImportID, l.BizDate, l.KeyID, l.KeyNameRaw, l.KeyDisplay,
 				l.Account, l.Method, l.Model, l.SeriesCode, l.InQty, l.OutQty, l.TotalQty, l.List, l.Disc, l.Rate, l.Voucher, l.Net,
-				l.Q, stored, l.O, l.P.Round(6), nullInt(l.RuleCust), nullInt(l.RuleOff), l.CustUnmatched, l.OffUnmatched, l.Flag)
+				l.Q, stored, l.O, l.P.Round(6), nullInt(l.RuleCust), nullInt(l.RuleOff), l.CustUnmatched, l.OffUnmatched, l.Flag, l.CustNote)
 		}
 		if _, err := tx.Exec(sb.String(), args...); err != nil {
 			return fmt.Errorf("写入账单快照失败: %w", err)
@@ -629,7 +629,7 @@ func loadMMBatch(q mmQ, batchID int64) (*MMIssuedBatch, error) {
 		SELECT s.bill_id, s.src_line_id, s.import_id, s.biz_date::text, s.key_id, s.key_name_raw, s.key_name_display, s.account, s.method, s.model,
 		       s.series_code, s.in_qty::text, s.out_qty::text, s.total_qty::text, s.list_amount::text, s.disc_amount::text, s.disc_rate::text,
 		       s.voucher::text, s.net_amount::text, s.q_cust::text, s.r_cust::text, s.o_off::text, s.p_off::text,
-		       COALESCE(s.rule_id_cust,0), COALESCE(s.rule_id_off,0), s.cust_unmatched, s.off_unmatched, s.flag
+		       COALESCE(s.rule_id_cust,0), COALESCE(s.rule_id_off,0), s.cust_unmatched, s.off_unmatched, s.flag, s.cust_note
 		FROM mm_bill_line_snap s JOIN mm_bill b ON b.id = s.bill_id WHERE b.batch_id = $1 ORDER BY s.account, s.line_no`, batchID)
 	if err != nil {
 		return nil, fmt.Errorf("读取账单快照失败: %w", err)
@@ -642,7 +642,7 @@ func loadMMBatch(q mmQ, batchID int64) (*MMIssuedBatch, error) {
 		var inQ, outQ, totQ, list, disc, rate, vou, net, q, r, o, p string
 		if err := lrows.Scan(&billID, &srcID, &impID, &l.BizDate, &l.KeyID, &l.KeyNameRaw, &l.KeyDisplay, &l.Account, &l.Method, &l.Model,
 			&l.SeriesCode, &inQ, &outQ, &totQ, &list, &disc, &rate, &vou, &net, &q, &r, &o, &p,
-			&l.RuleCust, &l.RuleOff, &l.CustUnmatched, &l.OffUnmatched, &l.Flag); err != nil {
+			&l.RuleCust, &l.RuleOff, &l.CustUnmatched, &l.OffUnmatched, &l.Flag, &l.CustNote); err != nil {
 			return nil, err
 		}
 		l.ID, l.ImportID = srcID.Int64, impID.Int64

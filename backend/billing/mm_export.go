@@ -12,7 +12,8 @@ import (
 
 // 客户账单导出（xlsx + 说明文本）与官方账单回写。
 //
-// 客户版明细只有 12 列，不含任何成本口径；导出前对生成的文件做一次敏感字段扫描，命中即阻断。
+// 客户版明细是 12 列 + 一列「折扣备注」（客户折扣规则的备注，写给客户看的说明），不含任何成本口径；
+// 导出前对生成的文件做一次敏感字段扫描，命中即阻断。
 
 // 客户版明细列（不含任何成本口径）。
 var mmCustomerColumns = []string{
@@ -23,6 +24,21 @@ var mmCustomerColumns = []string{
 // 客户版里绝不能出现的字样（官方折扣、成本、毛利、内部备注等）。
 var mmSensitiveWords = []string{
 	"折后金额", "折扣率", "代金券", "券后", "官方", "达夫", "毛利", "成本", "内部备注", "永久5折", "永久 5 折", "补差",
+}
+
+// mmNoteHeader 明细表最后一列：出账时命中的客户折扣规则的备注。
+const mmNoteHeader = "折扣备注"
+
+// mmScanNote 扫描折扣备注。备注是写给客户看的说明，「官方免费体验」这类说法是正当的，所以放行「官方」二字；
+// 其余成本口径的字样（折后金额、代金券、达夫、毛利、永久5折……）照样拦。
+func mmScanNote(text string) []string {
+	var hit []string
+	for _, w := range MMScanSensitive(text) {
+		if w != "官方" {
+			hit = append(hit, w)
+		}
+	}
+	return hit
 }
 
 // MMScanSensitive 扫描文本里的敏感字样，返回命中的词。
@@ -542,11 +558,13 @@ func mmWriteDetailSheet(f *excelize.File, st *mmBillStyles, info MMBatchInfo, a 
 	if err != nil {
 		return err
 	}
-	ncol := len(mmCustomerHeaders)
+	widths := []float64{13, 23, 24, 10, 20, 28, 22, 22, 22, 15, 10, 16}
 	if a.conv {
-		ncol += 2
+		widths = append(widths, 10, 16)
 	}
-	for i, w := range []float64{13, 23, 24, 10, 20, 28, 22, 22, 22, 15, 10, 16, 10, 16}[:ncol] {
+	widths = append(widths, 30) // 折扣备注永远在最后一列，不打乱前面公式引用的列位置
+	ncol := len(widths)
+	for i, w := range widths {
 		if err := sw.SetColWidth(i+1, i+1, w); err != nil {
 			return err
 		}
@@ -587,6 +605,7 @@ func mmWriteDetailSheet(f *excelize.File, st *mmBillStyles, info MMBatchInfo, a 
 	if a.conv {
 		hdr = append(hdr, mmV(st.head, "汇率"), mmV(st.head, "折算后金额"))
 	}
+	hdr = append(hdr, mmV(st.head, mmNoteHeader))
 	if err := sw.SetRow(mmCellName(1, mmDetailHeadRow), hdr, excelize.RowOpts{Height: 36}); err != nil {
 		return err
 	}
@@ -608,6 +627,11 @@ func mmWriteDetailSheet(f *excelize.File, st *mmBillStyles, info MMBatchInfo, a 
 		if a.conv {
 			cells = append(cells, mmV(st.dFx, fx.Float64()), mmF(st.dMoney, fmt.Sprintf("L%d*M%d", r, r), l.List.Mul(l.Q).Mul(fx)))
 		}
+		if l.CustNote != "" {
+			cells = append(cells, mmV(st.dText, l.CustNote))
+		} else {
+			cells = append(cells, mmV(st.dText, nil))
+		}
 		return sw.SetRow(mmCellName(1, r), cells)
 	}
 	// 合计 / 小计行：A~I 合并成标签，J、L 对上方数据行求和。
@@ -627,6 +651,7 @@ func mmWriteDetailSheet(f *excelize.File, st *mmBillStyles, info MMBatchInfo, a 
 		if a.conv {
 			cells = append(cells, mmV(st.tFx, fx.Float64()), mmF(st.tMoney, fmt.Sprintf("L%d*M%d", r, r), settle.Mul(fx)))
 		}
+		cells = append(cells, mmV(st.tLabel, nil))
 		if err := sw.SetRow(mmCellName(1, r), cells); err != nil {
 			return err
 		}
@@ -657,7 +682,8 @@ func mmWriteDetailSheet(f *excelize.File, st *mmBillStyles, info MMBatchInfo, a 
 	return sw.Flush()
 }
 
-// mmScanWorkbook 扫描整本 xlsx 的所有单元格。接口密钥名称列与客户名称是客户自己的命名，不在扫描范围内。
+// mmScanWorkbook 扫描整本 xlsx 的所有单元格。接口密钥名称列与客户名称是客户自己的命名，不在扫描范围内；
+// 「折扣备注」列按 mmScanNote 的口径扫（放行「官方」二字，其余照拦）。
 func mmScanWorkbook(data []byte, ignore ...string) ([]string, error) {
 	f, err := excelize.OpenReader(bytes.NewReader(data))
 	if err != nil {
@@ -670,12 +696,15 @@ func mmScanWorkbook(data []byte, ignore ...string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		skipCol := -1
+		skipCol, noteCol := -1, -1
 		for ri, row := range rows {
 			isHeader := false
 			for ci, c := range row {
-				if c == "接口密钥名称" {
+				switch c {
+				case "接口密钥名称":
 					skipCol, isHeader = ci, true
+				case mmNoteHeader:
+					noteCol, isHeader = ci, true
 				}
 			}
 			for ci, c := range row {
@@ -688,7 +717,11 @@ func mmScanWorkbook(data []byte, ignore ...string) ([]string, error) {
 						text = strings.ReplaceAll(text, ig, "")
 					}
 				}
-				for _, w := range MMScanSensitive(text) {
+				scan := MMScanSensitive
+				if ci == noteCol && !isHeader {
+					scan = mmScanNote
+				}
+				for _, w := range scan(text) {
 					hits = append(hits, fmt.Sprintf("%s 第%d行第%d列「%s」含「%s」", sheet, ri+1, ci+1, c, w))
 				}
 			}
@@ -738,10 +771,78 @@ func MMBillSummaryText(b *MMIssuedBatch) string {
 		for _, m := range acc.ByModel {
 			fmt.Fprintf(&sb, "    - %s：%d 行，结算原价 %s，客户结算 %s，折扣 %s\n", m.Model, m.Rows, mmMoney(m.List), mmMoney(m.Settle), m.DiscRate)
 		}
+		if notes := mmNoteGroups(b.Lines, acc.Account); len(notes) > 0 {
+			sb.WriteString("  折扣备注：\n")
+			for _, n := range notes {
+				models := strings.Join(n.models, "、")
+				if len(n.models) > 3 {
+					models = fmt.Sprintf("%s 等 %d 个模型", strings.Join(n.models[:3], "、"), len(n.models))
+				}
+				period := n.first
+				if n.last != n.first {
+					period = n.first + " ~ " + n.last
+				}
+				fmt.Fprintf(&sb, "    - %s：%s，%s，折扣 %s，%d 行，结算原价 %s，客户结算 %s\n",
+					n.note, models, period, n.q.Trim(4), n.rows, mmMoney(n.list), mmMoney(n.settle))
+			}
+		}
 		sb.WriteString("\n")
 	}
 	sb.WriteString("对账口径：客户结算金额 = 结算原价 × 客户折扣，按账单日期（UTC）逐行计算；合计为各行未舍入金额累加后再保留 4 位小数；国内（CNY）与海外（USD）分别统计，不合并。\n")
 	return sb.String()
+}
+
+// mmNoteGroup 账单说明里的一条折扣备注：同一备注、同一折扣的行并成一条。
+type mmNoteGroup struct {
+	note        string
+	q           MMDec
+	models      []string
+	first, last string
+	rows        int
+	list        MMDec
+	settle      MMDec
+}
+
+// mmNoteGroups 某账户里带折扣备注的行，按「备注 + 折扣」归并，按最早日期排序。
+// 模型、日期范围都取自这些行本身（快照里冻结的内容），不回头查规则。
+func mmNoteGroups(lines []MMBillLine, account string) []*mmNoteGroup {
+	byKey := map[string]*mmNoteGroup{}
+	seenModel := map[string]bool{}
+	var out []*mmNoteGroup
+	for _, l := range lines {
+		if l.Account != account || l.CustNote == "" {
+			continue
+		}
+		k := l.CustNote + "\x00" + l.Q.Trim(6)
+		g := byKey[k]
+		if g == nil {
+			g = &mmNoteGroup{note: l.CustNote, q: l.Q, first: l.BizDate, last: l.BizDate}
+			byKey[k] = g
+			out = append(out, g)
+		}
+		if !seenModel[k+"\x00"+l.Model] {
+			seenModel[k+"\x00"+l.Model] = true
+			g.models = append(g.models, l.Model)
+		}
+		if l.BizDate < g.first {
+			g.first = l.BizDate
+		}
+		if l.BizDate > g.last {
+			g.last = l.BizDate
+		}
+		g.rows++
+		g.list, g.settle = g.list.Add(l.List), g.settle.Add(l.R)
+	}
+	for _, g := range out {
+		sort.Strings(g.models)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].first != out[j].first {
+			return out[i].first < out[j].first
+		}
+		return out[i].note < out[j].note
+	})
+	return out
 }
 
 // ---------- 回写官方账单 ----------
