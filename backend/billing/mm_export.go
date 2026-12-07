@@ -467,6 +467,8 @@ func mmWriteSummarySheet(f *excelize.File, st *mmBillStyles, info MMBatchInfo, s
 	}
 
 	row := 4
+	// subRows 各账户「小计」所在的行，合计区的公式要引用它们。
+	subRows := make([]int, len(sheets))
 	for i, a := range sheets {
 		ord := ""
 		if i < len(mmCNOrdinals) {
@@ -538,6 +540,7 @@ func mmWriteSummarySheet(f *excelize.File, st *mmBillStyles, info MMBatchInfo, s
 		if err := sw.MergeCell(mmCellName(1, row), mmCellName(2, row)); err != nil {
 			return err
 		}
+		subRows[i] = row
 		row++
 
 		if len(a.adjust) > 0 {
@@ -560,11 +563,106 @@ func mmWriteSummarySheet(f *excelize.File, st *mmBillStyles, info MMBatchInfo, s
 	}
 
 	note := "核对说明：① 明细表每一行「客户结算金额 = 结算原价 × 客户折扣」；② 本表各接口密钥的行数与金额，按接口密钥ID从对应明细表汇总；" +
-		"③ 小计为各接口密钥之和，综合折扣 = 客户结算金额 ÷ 结算原价。以上单元格均为公式，可点开查看并自行验算。"
+		"③ 小计为各接口密钥之和，综合折扣 = 客户结算金额 ÷ 结算原价"
+
+	// 合计区：客户约定了统一的结算币种时，各账户折算成同一币种后再求一次和。
+	//
+	// 没有它的话，这张表只有「国内小计（元）」和「海外折算后金额（元）」两个数，
+	// 客户要付的总数得自己拿计算器加——而这正是统一币种出账要给出的那个数。
+	// 各账户按原币种分别结算时（没有折算）不出这一区：人民币和美金不能相加。
+	if cur, ok := mmUnifiedSettleCurrency(sheets); ok {
+		ord := ""
+		if len(sheets) < len(mmCNOrdinals) {
+			ord = mmCNOrdinals[len(sheets)] + "、"
+		}
+		unit := mmCurrencyUnit(cur)
+		if err := banner(row, st.section, 6, fmt.Sprintf("%s合计（折算为%s %s）", ord, mmCurrencyName(cur), cur), 0); err != nil {
+			return err
+		}
+		row++
+		hdr := []interface{}{
+			mmV(st.head, "账户"), mmV(st.head, nil), mmV(st.head, "明细行数"),
+			mmV(st.head, "结算原价（"+unit+"）"), mmV(st.head, "客户结算金额（"+unit+"）"), mmV(st.head, "综合折扣"),
+		}
+		if err := sw.SetRow(mmCellName(1, row), hdr); err != nil {
+			return err
+		}
+		if err := sw.MergeCell(mmCellName(1, row), mmCellName(2, row)); err != nil {
+			return err
+		}
+		row++
+
+		first := row
+		var rowsAll int
+		var listAll, settleAll MMDec
+		for i, a := range sheets {
+			sr := subRows[i]
+			label := a.acc.AccountLabel
+			// 结算原价与客户结算金额都引用上面该账户的小计；需要折算的账户再乘它那一行的汇率，
+			// 折算后的结算金额直接引用小计行已经算好的「折算后金额」，两处不会各算出一个数。
+			listF, settleF := fmt.Sprintf("D%d", sr), fmt.Sprintf("E%d", sr)
+			list, settle := a.list, a.settle
+			if a.conv {
+				label += fmt.Sprintf("（%s 按汇率 %s 折算）", a.acc.Currency, fx.Trim(6))
+				listF, settleF = fmt.Sprintf("D%d*G%d", sr, sr), fmt.Sprintf("H%d", sr)
+				list, settle = a.list.Mul(fx), a.settle.Mul(fx)
+			}
+			cells := []interface{}{
+				mmV(st.sText, label), mmV(st.sText, nil),
+				mmF(st.sInt, fmt.Sprintf("C%d", sr), MMDecFromInt(int64(len(a.normal)))),
+				mmF(st.sMoney, listF, list),
+				mmF(st.sMoney, settleF, settle),
+				mmF(st.sRate, fmt.Sprintf("IF(D%d=0,0,E%d/D%d)", row, row, row), mmRatio(settle, list)),
+			}
+			if err := sw.SetRow(mmCellName(1, row), cells); err != nil {
+				return err
+			}
+			if err := sw.MergeCell(mmCellName(1, row), mmCellName(2, row)); err != nil {
+				return err
+			}
+			rowsAll += len(a.normal)
+			listAll, settleAll = listAll.Add(list), settleAll.Add(settle)
+			row++
+		}
+		sum := func(col string) string { return fmt.Sprintf("SUM(%s%d:%s%d)", col, first, col, row-1) }
+		tot := []interface{}{
+			mmV(st.tLabel, "合计"), mmV(st.tLabel, nil),
+			mmF(st.tInt, sum("C"), MMDecFromInt(int64(rowsAll))),
+			mmF(st.tMoney, sum("D"), listAll),
+			mmF(st.tMoney, sum("E"), settleAll),
+			mmF(st.tRate, fmt.Sprintf("IF(D%d=0,0,E%d/D%d)", row, row, row), mmRatio(settleAll, listAll)),
+		}
+		if err := sw.SetRow(mmCellName(1, row), tot); err != nil {
+			return err
+		}
+		if err := sw.MergeCell(mmCellName(1, row), mmCellName(2, row)); err != nil {
+			return err
+		}
+		row += 2
+		note += fmt.Sprintf("；④ 合计为各账户小计折算为%s后相加", mmCurrencyName(cur))
+	}
+
+	note += "。以上单元格均为公式，可点开查看并自行验算。"
 	if err := banner(row, st.note, ncol, note, 30); err != nil {
 		return err
 	}
 	return sw.Flush()
+}
+
+// mmUnifiedSettleCurrency 这张账单是不是「统一币种」出的：涉及多个账户、结算币种相同、
+// 且至少有一个账户做了折算。是的话返回那个结算币种。
+func mmUnifiedSettleCurrency(sheets []*mmAccSheet) (string, bool) {
+	if len(sheets) < 2 {
+		return "", false
+	}
+	cur, anyConv := sheets[0].acc.SettleCurrency, false
+	for _, a := range sheets {
+		if a.acc.SettleCurrency == "" || a.acc.SettleCurrency != cur {
+			return "", false
+		}
+		anyConv = anyConv || a.conv
+	}
+	return cur, anyConv
 }
 
 func mmWriteDetailSheet(f *excelize.File, st *mmBillStyles, info MMBatchInfo, a *mmAccSheet, fx MMDec) error {
@@ -802,8 +900,44 @@ func MMBillSummaryText(b *MMIssuedBatch) string {
 		}
 		sb.WriteString("\n")
 	}
-	sb.WriteString("对账口径：客户结算金额 = 结算原价 × 客户折扣，按账单日期（UTC）逐行计算；合计为各行未舍入金额累加后再保留 4 位小数；国内（CNY）与海外（USD）分别统计，不合并。\n")
+
+	// 统一币种出账：各账户折算后再给一个合计，与 xlsx「按Key汇总」表的合计区同一个数。
+	scope := "国内（CNY）与海外（USD）分别统计，不合并"
+	if cur, list, settle, ok := mmUnifiedTotals(b.Accounts); ok {
+		fmt.Fprintf(&sb, "■ 合计（折算为 %s）\n", cur)
+		fmt.Fprintf(&sb, "  结算原价合计：%s %s\n", mmMoney(list), cur)
+		fmt.Fprintf(&sb, "  客户结算金额合计：%s %s\n", mmMoney(settle), cur)
+		fmt.Fprintf(&sb, "  综合折扣：%s\n\n", mmRate(settle, list))
+		scope = fmt.Sprintf("国内与海外分别统计，按约定汇率折算为 %s 后合计", cur)
+	}
+	sb.WriteString("对账口径：客户结算金额 = 结算原价 × 客户折扣，按账单日期（UTC）逐行计算；合计为各行未舍入金额累加后再保留 4 位小数；" + scope + "。\n")
 	return sb.String()
+}
+
+// mmUnifiedTotals 统一币种出账时，各账户折算成结算币种后的结算原价与客户结算金额合计。
+// 判据与 mmUnifiedSettleCurrency 相同：多个账户、结算币种一致、至少一个账户做了折算。
+// 调账 / 退款行不计入，与各账户的合计口径一致。
+func mmUnifiedTotals(accounts []MMAccountSummary) (cur string, list, settle MMDec, ok bool) {
+	if len(accounts) < 2 {
+		return "", MMDec{}, MMDec{}, false
+	}
+	cur = accounts[0].SettleCurrency
+	anyConv := false
+	for _, acc := range accounts {
+		if acc.SettleCurrency == "" || acc.SettleCurrency != cur {
+			return "", MMDec{}, MMDec{}, false
+		}
+		if acc.Currency == acc.SettleCurrency {
+			list, settle = list.Add(acc.ListTotal), settle.Add(acc.SettleTotal)
+			continue
+		}
+		if acc.FxRate == "" {
+			return "", MMDec{}, MMDec{}, false
+		}
+		anyConv = true
+		list, settle = list.Add(acc.ListTotal.Mul(MustMMDec(acc.FxRate))), settle.Add(acc.Converted)
+	}
+	return cur, list, settle, anyConv
 }
 
 // mmNoteGroup 账单说明里的一条折扣备注：同一备注、同一折扣的行并成一条。

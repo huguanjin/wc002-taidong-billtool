@@ -315,6 +315,92 @@ func TestMMCustomerWorkbookUsesVerifiableFormulas(t *testing.T) {
 	assert.Equal(t, []string{"汇率", "折算后金额", mmNoteHeader}, rows[mmDetailHeadRow-1][12:], "折扣备注排在折算列之后，不挪动公式引用的列")
 }
 
+// 统一币种出账（海外按汇率折成人民币）时，「按Key汇总」在各账户小计之后再给一个合计：
+// 客户要付的总数必须直接写在表上，而且同样是能点开验算的公式。
+func TestMMCustomerWorkbookUnifiedCurrencyGrandTotal(t *testing.T) {
+	fx := synthFixture()
+	in := fx.input(shuyanRules())
+	in.Customer = MMCustomer{ID: 1, Name: "数眼", Currency: "CNY", FxRate: "7"}
+	p, err := MMComputeBill(in)
+	require.NoError(t, err)
+	b := buildBatchFromPreview(t, p, in.Customer)
+	data, err := MMBuildCustomerWorkbook(b)
+	require.NoError(t, err)
+	f, err := excelize.OpenReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer f.Close()
+
+	// 按 A 列的标签找行：小计两行（国内、海外），合计区在它们之后。
+	rows, err := f.GetRows(mmSumSheet)
+	require.NoError(t, err)
+	var subRows []int
+	totalRow := 0
+	for i, r := range rows {
+		if len(r) == 0 {
+			continue
+		}
+		switch r[0] {
+		case "小计":
+			subRows = append(subRows, i+1)
+		case "合计":
+			totalRow = i + 1
+		}
+	}
+	require.Len(t, subRows, 2)
+	require.NotZero(t, totalRow, "统一币种出账必须有合计行")
+	cnSub, osSub := subRows[0], subRows[1]
+	cnRow, osRow := totalRow-2, totalRow-1
+
+	formula := func(col string, row int) string {
+		s, err := f.GetCellFormula(mmSumSheet, fmt.Sprintf("%s%d", col, row))
+		require.NoError(t, err)
+		return s
+	}
+	cached := func(col string, row int) string {
+		s, err := f.GetCellValue(mmSumSheet, fmt.Sprintf("%s%d", col, row), excelize.Options{RawCellValue: true})
+		require.NoError(t, err)
+		return s
+	}
+	assert.Contains(t, rows[totalRow-5][0], "合计（折算为人民币 CNY）")
+	assert.Equal(t, "国内", cached("A", cnRow))
+	assert.Equal(t, "海外（USD 按汇率 7 折算）", cached("A", osRow))
+
+	// 国内本来就是人民币，直接引用小计；海外引用小计行已经算好的折算后金额。
+	assert.Equal(t, fmt.Sprintf("E%d", cnSub), formula("E", cnRow))
+	assert.Equal(t, fmt.Sprintf("H%d", osSub), formula("E", osRow))
+	assert.Equal(t, fmt.Sprintf("D%d*G%d", osSub, osSub), formula("D", osRow))
+	assert.Equal(t, fmt.Sprintf("SUM(E%d:E%d)", cnRow, osRow), formula("E", totalRow))
+	assert.Equal(t, fmt.Sprintf("IF(D%d=0,0,E%d/D%d)", totalRow, totalRow, totalRow), formula("F", totalRow))
+
+	// 国内 322 + 海外 80 × 7 = 882；结算原价 400 + 100 × 7 = 1100。
+	assert.Equal(t, "560", cached("E", osRow))
+	assert.Equal(t, "882", cached("E", totalRow))
+	assert.Equal(t, "1100", cached("D", totalRow))
+	text := MMBillSummaryText(b)
+	assert.Contains(t, text, "■ 合计（折算为 CNY）")
+	assert.Contains(t, text, "客户结算金额合计：882.0000 CNY")
+	assert.NotContains(t, text, "不合并")
+
+	// 各账户按原币种分别结算时不能相加：没有合计区，说明文本仍写明不合并。
+	in.Customer = MMCustomer{ID: 1, Name: "数眼"}
+	p, err = MMComputeBill(in)
+	require.NoError(t, err)
+	b = buildBatchFromPreview(t, p, in.Customer)
+	data, err = MMBuildCustomerWorkbook(b)
+	require.NoError(t, err)
+	f2, err := excelize.OpenReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer f2.Close()
+	rows, err = f2.GetRows(mmSumSheet)
+	require.NoError(t, err)
+	for _, r := range rows {
+		if len(r) > 0 {
+			assert.NotEqual(t, "合计", r[0], "人民币和美金不能加在一起")
+		}
+	}
+	assert.Contains(t, MMBillSummaryText(b), "不合并")
+}
+
 // 每个账户一张「按模型汇总」：行数、用量、金额都按模型名称从该账户的明细表汇总（公式 + 缓存值）。
 func TestMMCustomerWorkbookModelSummarySheets(t *testing.T) {
 	fx := synthFixture()
