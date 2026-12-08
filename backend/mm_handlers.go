@@ -920,30 +920,33 @@ type mmReconReq struct {
 	Month       string `json:"month"`
 	PeriodStart string `json:"periodStart"`
 	PeriodEnd   string `json:"periodEnd"`
+	// Account 只对「导出补偿明细」生效：cn 只导国内、os 只导海外，空为全部。
+	Account string `json:"account"`
 }
 
-func mmReconCompute(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) *billing.MMRecon {
+// mmReconCompute 解析请求并核算。失败时已经写过响应，返回 nil。
+func mmReconCompute(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) (*billing.MMRecon, mmReconReq) {
 	var in mmReconReq
 	if !decodeJSONBody(w, r, &in) {
-		return nil
+		return nil, in
 	}
 	start, end, err := mmPeriodArgs(in.Month, in.PeriodStart, in.PeriodEnd)
 	if err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
-		return nil
+		return nil, in
 	}
 	rec, err := billing.ComputeMMRecon(cfg, start, end)
 	if err != nil {
 		mmFail(w, err)
-		return nil
+		return nil, in
 	}
-	return rec
+	return rec, in
 }
 
 // mmRecon 官方补偿与盈亏核算：整个账期按官方折扣应付多少、账单实际收了多少、官方还应补偿多少（只依赖官方账单与官方折扣），
 // 附带客户结算与毛利。仅内部。
 func mmRecon(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
-	rec := mmReconCompute(w, r, cfg)
+	rec, _ := mmReconCompute(w, r, cfg)
 	if rec == nil {
 		return
 	}
@@ -954,7 +957,7 @@ func mmRecon(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
 }
 
 func mmReconExport(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
-	rec := mmReconCompute(w, r, cfg)
+	rec, _ := mmReconCompute(w, r, cfg)
 	if rec == nil {
 		return
 	}
@@ -973,9 +976,16 @@ func mmReconExport(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig)
 }
 
 // mmReconExportOfficial 导出发给官方的补偿明细表：只有官方口径，不含客户、客户折扣与毛利。
+// 请求里的 account 选导出范围：空 = 国内 + 海外，cn = 只导国内，os = 只导海外。
 func mmReconExportOfficial(w http.ResponseWriter, r *http.Request, cfg billing.PGConfig) {
-	rec := mmReconCompute(w, r, cfg)
+	rec, in := mmReconCompute(w, r, cfg)
 	if rec == nil {
+		return
+	}
+	account := strings.TrimSpace(in.Account)
+	rec, err := billing.MMReconOnlyAccount(rec, account)
+	if err != nil {
+		httpError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	data, err := billing.MMBuildCompensationWorkbook(rec)
@@ -983,7 +993,7 @@ func mmReconExportOfficial(w http.ResponseWriter, r *http.Request, cfg billing.P
 		httpError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
-	name := billing.MMCompensationExportName(rec)
+	name := billing.MMCompensationExportName(rec, account)
 	jobID, _, err := mmRegisterDownload(data, name)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, err.Error())

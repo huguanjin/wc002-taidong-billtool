@@ -717,7 +717,7 @@ func TestMMReconPromisedVsBilledAndCompensation(t *testing.T) {
 	require.NoError(t, err)
 	defer of.Close()
 	assert.Equal(t, []string{"补偿汇总", "折扣未生效明细", "国内明细"}, of.GetSheetList())
-	assert.Equal(t, "MiniMax折扣补偿明细_2026-11.xlsx", MMCompensationExportName(r))
+	assert.Equal(t, "MiniMax折扣补偿明细_2026-11.xlsx", MMCompensationExportName(r, ""))
 	ocell := func(sheet, c string) [2]string {
 		fm, err := of.GetCellFormula(sheet, c)
 		require.NoError(t, err)
@@ -756,6 +756,100 @@ func TestMMReconPromisedVsBilledAndCompensation(t *testing.T) {
 	grows, err := of.GetRows("折扣未生效明细")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"国内", "Dataeyes", keyA, "MiniMax-M3-512k", "0.78", "1.0000", "1", "100.0000", "22.0000", "2026-11-01 ~ 2026-11-01", "2026-11-02"}, grows[4])
+}
+
+// 补偿明细可以整体导，也可以只导国内或只导海外。只导一个账户时，那个账户的数与整体导出时完全一致，
+// 另一个账户在整本文件里不出现；文件名带上范围，三份不重名。
+func TestMMCompensationWorkbookSingleAccountExport(t *testing.T) {
+	line := func(id int64, acc, cur, date, key, list, disc string) MMLine {
+		return MMLine{ID: id, ImportID: 1, SrcRow: int(id) + 7, BizDate: date, KeyID: key, KeyNameRaw: "k" + acc, Method: "chatcompletion-v2",
+			Model: "MiniMax-M3-512k", List: MustMMDec(list), Disc: MustMMDec(disc),
+			Rate: MustMMDec(disc).MustQuo(MustMMDec(list)), Account: acc, Currency: cur}
+	}
+	const keyCN, keyOS = keyDataeyes, "2124158788138181274"
+	r := MMComputeRecon(MMReconInput{
+		PeriodStart: "2026-11-01", PeriodEnd: "2026-11-30",
+		Lines: []MMLine{
+			line(1, MMAccountCN, "CNY", "2026-11-01", keyCN, "100", "100"), // 国内：折扣没生效，多收 22
+			line(2, MMAccountOS, "USD", "2026-11-02", keyOS, "50", "39"),   // 海外：按承诺折扣收的
+			{ID: 3, ImportID: 1, SrcRow: 10, BizDate: "2026-11-30", KeyNameRaw: "账户级调账", Method: "账单调整", Model: "账单调整",
+				List: MustMMDec("-5"), Disc: MustMMDec("-5"), Net: MustMMDec("-5"), Flag: MMFlagAcctAdjust, Account: MMAccountOS, Currency: "USD"},
+		},
+		KeyOwner: map[string]int64{}, OwnerNames: map[int64]string{},
+		KeyNames: map[string]string{keyCN: "kcn", keyOS: "kos"}, ModelSeries: map[string]string{"MiniMax-M3-512k": "M3"},
+		Rules: NewMMRuleSet([]MMRule{rule(1, MMOwnerOfficial, 0, MMScopeSeries, "M3", "0.78", "2026-01-01", "")}),
+	})
+	require.Len(t, r.Accounts, 2)
+
+	type book struct {
+		sheets  []string
+		summary [][]string
+		gaps    [][]string
+	}
+	export := func(account string) book {
+		scoped, err := MMReconOnlyAccount(r, account)
+		require.NoError(t, err)
+		data, err := MMBuildCompensationWorkbook(scoped)
+		require.NoError(t, err)
+		f, err := excelize.OpenReader(bytes.NewReader(data))
+		require.NoError(t, err)
+		defer f.Close()
+		b := book{sheets: f.GetSheetList()}
+		b.summary, err = f.GetRows(mmCompSummarySheet)
+		require.NoError(t, err)
+		b.gaps, err = f.GetRows(mmCompGapSheet)
+		require.NoError(t, err)
+		return b
+	}
+	// 汇总表里某个账户的那一行（第 5 行起是数据）。
+	accountRow := func(b book, label string) []string {
+		for _, row := range b.summary[4:] {
+			if len(row) > 0 && row[0] == label {
+				return row
+			}
+		}
+		return nil
+	}
+
+	all, cn, os_ := export(""), export(MMAccountCN), export(MMAccountOS)
+	assert.Equal(t, []string{"补偿汇总", "折扣未生效明细", "国内明细", "海外明细"}, all.sheets)
+	assert.Equal(t, []string{"补偿汇总", "折扣未生效明细", "国内明细"}, cn.sheets)
+	assert.Equal(t, []string{"补偿汇总", "折扣未生效明细", "海外明细"}, os_.sheets)
+
+	// 留下的账户，汇总行逐格与整体导出一致；另一个账户不出现。
+	require.NotNil(t, accountRow(all, "国内"))
+	require.NotNil(t, accountRow(all, "海外"))
+	assert.Equal(t, accountRow(all, "国内"), accountRow(cn, "国内"))
+	assert.Equal(t, accountRow(all, "海外"), accountRow(os_, "海外"))
+	assert.Nil(t, accountRow(cn, "海外"))
+	assert.Nil(t, accountRow(os_, "国内"))
+	assert.Equal(t, "22.0000", accountRow(cn, "国内")[10], "国内需补偿 22")
+	assert.Equal(t, "-5.0000", accountRow(os_, "海外")[10], "海外只有调账 −5")
+
+	assert.Contains(t, all.summary[1][0], "国内与海外分别统计")
+	assert.Contains(t, cn.summary[1][0], "仅国内账户（CNY）")
+	assert.Contains(t, os_.summary[1][0], "仅海外账户（USD）")
+
+	// 折扣未生效明细跟着范围走：国内有一项，只导海外时没有。
+	assert.Equal(t, "国内", cn.gaps[4][0])
+	for _, row := range os_.gaps {
+		for _, c := range row {
+			assert.NotContains(t, c, keyCN, "只导海外的文件里不该出现国内的 Key")
+		}
+	}
+
+	assert.Equal(t, "MiniMax折扣补偿明细_2026-11.xlsx", MMCompensationExportName(r, ""))
+	assert.Equal(t, "MiniMax折扣补偿明细_国内_2026-11.xlsx", MMCompensationExportName(r, MMAccountCN))
+	assert.Equal(t, "MiniMax折扣补偿明细_海外_2026-11.xlsx", MMCompensationExportName(r, MMAccountOS))
+
+	// 筛选不改动原来的核算结果；账期里没有该账户、或范围写错时报错而不是导出一份空文件。
+	assert.Len(t, r.Accounts, 2)
+	onlyCN, err := MMReconOnlyAccount(r, MMAccountCN)
+	require.NoError(t, err)
+	_, err = MMReconOnlyAccount(onlyCN, MMAccountOS)
+	assert.ErrorContains(t, err, "没有海外账户的账单数据")
+	_, err = MMReconOnlyAccount(r, "jp")
+	assert.Error(t, err)
 }
 
 // 金额极小的行，账单按 4 位小数舍入后「折后 ÷ 原价」会失真，不能当成折扣没生效。

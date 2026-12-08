@@ -23,9 +23,44 @@ var mmCompDetailHeaders = []string{
 	"结算原价", "折后金额", "折扣率", "已抵扣代金券", "券后消耗", "承诺折扣", "承诺价\n（结算原价×承诺折扣）", "券后 − 承诺价\n（正=多收）", "备注",
 }
 
-// MMCompensationExportName 导出文件名。
-func MMCompensationExportName(r *MMRecon) string {
-	return fmt.Sprintf("MiniMax折扣补偿明细_%s.xlsx", strings.ReplaceAll(r.PeriodLabel, "~", "至"))
+// MMCompensationExportName 导出文件名。account 是本次导出的范围（见 MMReconOnlyAccount）：
+// 只导一个账户时文件名带上「国内 / 海外」，同一账期的三份文件下载下来不会重名、也分得清。
+func MMCompensationExportName(r *MMRecon, account string) string {
+	scope := ""
+	if account != "" {
+		scope = MMAccountLabel(account) + "_"
+	}
+	return fmt.Sprintf("MiniMax折扣补偿明细_%s%s.xlsx", scope, strings.ReplaceAll(r.PeriodLabel, "~", "至"))
+}
+
+// MMReconOnlyAccount 只保留一个账户的核算结果，供补偿明细「只导国内 / 只导海外」用。
+// account 为空表示不筛选，原样返回。返回的是副本，不改动传入的核算结果。
+//
+// 各账户的数本来就是分开算的（国内 CNY、海外 USD 从不合并），所以筛选只是少导一部分，
+// 留下的那个账户的每一个数都与整体导出时一致。
+func MMReconOnlyAccount(r *MMRecon, account string) (*MMRecon, error) {
+	if account == "" {
+		return r, nil
+	}
+	if account != MMAccountCN && account != MMAccountOS {
+		return nil, fmt.Errorf("导出范围不合法：%s", account)
+	}
+	out := *r
+	out.Accounts, out.Lines = nil, nil
+	for _, a := range r.Accounts {
+		if a.Account == account {
+			out.Accounts = append(out.Accounts, a)
+		}
+	}
+	if len(out.Accounts) == 0 {
+		return nil, fmt.Errorf("%s 至 %s 没有%s账户的账单数据，无法单独导出", r.PeriodStart, r.PeriodEnd, MMAccountLabel(account))
+	}
+	for _, l := range r.Lines {
+		if l.Account == account {
+			out.Lines = append(out.Lines, l)
+		}
+	}
+	return &out, nil
 }
 
 // mmCompLayout 一个账户明细表的行号：汇总表的公式要引用它，所以先排好。
@@ -131,7 +166,13 @@ func mmCompSummary(f *excelize.File, st *mmBillStyles, r *MMRecon, layouts []*mm
 	if err := w.banner(st.title, fmt.Sprintf("MiniMax 折扣补偿明细（%s）", period), 32); err != nil {
 		return err
 	}
-	if err := w.banner(st.sub, fmt.Sprintf("账期：%s 至 %s%s国内与海外分别统计，不换汇合并", r.PeriodStart, r.PeriodEnd, mmSep), 0); err != nil {
+	// 副标题说清这份文件覆盖哪些账户：只有一个账户时写明是哪一个，
+	// 收件人不会以为另一个账户「没有要补的」。
+	scope := "国内与海外分别统计，不换汇合并"
+	if len(layouts) == 1 {
+		scope = fmt.Sprintf("仅%s账户（%s）", layouts[0].acc.AccountLabel, layouts[0].acc.Currency)
+	}
+	if err := w.banner(st.sub, fmt.Sprintf("账期：%s 至 %s%s%s", r.PeriodStart, r.PeriodEnd, mmSep, scope), 0); err != nil {
 		return err
 	}
 	w.skip()

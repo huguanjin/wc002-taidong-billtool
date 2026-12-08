@@ -54,6 +54,8 @@ async function run() {
     summaryTextFull.value = data.summaryTextFull || ''
     textAll.value = false
     showAllGaps.value = {}
+    // 换了账期，上次选的账户这次不一定有：回到「全部」，免得导出时报「没有该账户的数据」。
+    if (!(data.recon.accounts || []).some((a) => a.account === officialScope.value)) officialScope.value = ''
   } catch (err) {
     recon.value = null
     summaryText.value = ''
@@ -77,11 +79,14 @@ async function exportXlsx() {
 }
 
 // 发给官方的补偿明细表：只有官方口径，不含客户、客户折扣与毛利。
+// 导出范围：'' = 账期里的全部账户，'cn' / 'os' = 只导国内 / 只导海外（国内、海外往往要分开发给不同的对接人）。
+const officialScope = ref('')
+const scopeAccounts = computed(() => (recon.value && recon.value.accounts) || [])
 async function exportOfficial() {
   error.value = ''
   officialMsg.value = ''
   try {
-    const data = await mmPost('/api/mm/recon/export-official', periodBody(), unauth)
+    const data = await mmPost('/api/mm/recon/export-official', { ...periodBody(), account: officialScope.value }, unauth)
     officialMsg.value = `已生成「${data.fileName}」`
     window.location.href = data.downloadUrl
   } catch (err) {
@@ -201,12 +206,24 @@ function toggleGaps(acc) {
             <button type="button" class="mm-btn-primary" @click="copySummary">复制补偿说明</button>
             <label v-if="hasMoreText"><input v-model="textAll" type="checkbox" /> 列出全部未生效明细</label>
             <span class="mm-ok" v-if="copyMsg">{{ copyMsg }}</span>
+            <label v-if="scopeAccounts.length > 1">
+              导出范围
+              <select v-model="officialScope" class="mm-select">
+                <option value="">全部（{{ scopeAccounts.map((a) => a.accountLabel).join(' + ') }}）</option>
+                <option v-for="sa in scopeAccounts" :key="'scope-' + sa.account" :value="sa.account">
+                  仅{{ sa.accountLabel }}（{{ sa.currency }}）
+                </option>
+              </select>
+            </label>
             <button type="button" class="mm-btn" @click="exportOfficial">导出补偿明细 xlsx（可发官方）</button>
             <span class="mm-ok" v-if="officialMsg">{{ officialMsg }}</span>
           </div>
           <span class="mm-hint">
             补偿说明和补偿明细表里只有官方口径（结算原价、承诺折扣、折后金额、代金券、调账），不含客户名称、客户折扣、客户结算与毛利。
             明细表含汇总、折扣未生效明细和逐行明细，承诺价与差额是公式，官方可以点开核对。
+            <template v-if="scopeAccounts.length > 1">
+              「导出范围」只影响补偿明细 xlsx：选「仅国内」或「仅海外」时文件里只有那一个账户，数字与整体导出时一致；上面的补偿说明文字始终是全部账户。
+            </template>
           </span>
         </template>
       </div>
